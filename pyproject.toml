@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fluvialseis"
-version = "0.1.0a2"
+version = "0.1.0a3"
 description = "Native Python spectra and fluvial model inversion for environmental seismology"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,6 +25,7 @@ classifiers = [
 dependencies = ["numpy>=2.1", "scipy>=1.15"]
 
 [project.optional-dependencies]
+miniseed = ["obspy>=1.5.2"]
 test = ["pytest>=8.4", "ruff>=0.12", "mypy>=1.17"]
 
 [project.urls]
@@ -45,5 +46,5 @@ line-length = 100
 files = ["src/fluvialseis"]
 
 [[tool.mypy.overrides]]
-module = ["scipy", "scipy.*"]
+module = ["scipy", "scipy.*", "obspy", "obspy.*"]
 ignore_missing_imports = true

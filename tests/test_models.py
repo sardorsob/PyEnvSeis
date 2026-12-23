@@ -2,7 +2,13 @@ import numpy as np
 import pytest
 
 from fluvialseis import models
-from fluvialseis.models import ModelCandidate, build_catalogue, model_bedload, model_turbulence
+from fluvialseis.models import (
+    ModelCandidate,
+    build_catalogue,
+    model_bedload,
+    model_turbulence,
+    sample_candidates,
+)
 
 FREQUENCY = np.array([5.0, 12.0, 40.0, 117.0])
 REACH = {
@@ -17,6 +23,58 @@ REACH = {
     "v_0": 1200.0,
     "p_0": 0.48,
 }
+
+
+def test_sample_candidates_draws_ordered_reproducible_uniform_values():
+    options = {"h_w": (0.2, 2.0), "q_s": (0, 0.005), "seed": 2416}
+    n = 1000
+    candidates = sample_candidates(n, **options)
+    assert candidates == sample_candidates(n, **options)
+    assert candidates != sample_candidates(n, **{**options, "seed": 2417})
+    assert tuple(row.candidate_id for row in candidates) == tuple(
+        f"candidate-{i}" for i in range(1, n + 1)
+    )
+
+    unit_depth, unit_flux = np.random.default_rng(2416).random((2, n))
+    depths = np.array([row.h_w for row in candidates])
+    fluxes = np.array([row.q_s for row in candidates])
+    np.testing.assert_allclose(depths, 0.2 + 1.8 * unit_depth, rtol=3e-16, atol=0)
+    np.testing.assert_allclose(fluxes, 0.005 * unit_flux, rtol=3e-16, atol=0)
+    assert np.all((0.2 <= depths) & (depths <= 2.0))
+    assert np.all((0 <= fluxes) & (fluxes <= 0.005))
+
+
+def test_sample_candidates_accepts_fixed_depth_and_zero_flux():
+    result = sample_candidates(np.int64(2), h_w=(0.5, 0.5), q_s=(0, 0), seed=np.int64(0))
+
+    assert result == (ModelCandidate("candidate-1", 0.5, 0), ModelCandidate("candidate-2", 0.5, 0))
+
+
+@pytest.mark.parametrize(
+    ("parameter", "value"),
+    [
+        ("n", 0),
+        ("n", True),
+        ("n", 1.5),
+        ("seed", -1),
+        ("seed", False),
+        ("seed", None),
+        ("h_w", (0, 1)),
+        ("h_w", (1, 0.5)),
+        ("h_w", (True, 1)),
+        ("h_w", (1,)),
+        ("q_s", (-1, 0)),
+        ("q_s", (0, np.inf)),
+        ("q_s", (0, np.nan)),
+        ("q_s", None),
+    ],
+)
+def test_sample_candidates_rejects_invalid_inputs(parameter, value):
+    options = {"n": 3, "h_w": (0.2, 2), "q_s": (0, 0.005), "seed": 2416}
+    options[parameter] = value
+
+    with pytest.raises(ValueError, match=parameter):
+        sample_candidates(**options)
 
 
 def test_direct_model_options_against_eseis_081():

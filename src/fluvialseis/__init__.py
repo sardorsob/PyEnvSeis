@@ -3,12 +3,21 @@
 from .eseis_spectra import (
     EseisSpectrogram,
     EseisSpectrum,
+    band_mean_db,
     clip_eseis_spectrogram,
     eseis_spectrogram,
     eseis_spectrum,
 )
 from .inversion import FitResult, fit_catalogue, fit_eseis_catalogue
-from .models import ModelCandidate, ModelCatalogue, build_catalogue, model_bedload, model_turbulence
+from .miniseed import VelocityProvenance, VelocityTrace, read_velocity_mseed
+from .models import (
+    ModelCandidate,
+    ModelCatalogue,
+    build_catalogue,
+    model_bedload,
+    model_turbulence,
+    sample_candidates,
+)
 from .spectra import Spectrogram, Spectrum, periodogram, regrid_spectrogram, windowed_psd
 
 __all__ = [
@@ -19,6 +28,9 @@ __all__ = [
     "ModelCatalogue",
     "Spectrogram",
     "Spectrum",
+    "VelocityProvenance",
+    "VelocityTrace",
+    "band_mean_db",
     "build_catalogue",
     "clip_eseis_spectrogram",
     "eseis_spectrogram",
@@ -28,6 +40,8 @@ __all__ = [
     "model_bedload",
     "model_turbulence",
     "periodogram",
+    "read_velocity_mseed",
     "regrid_spectrogram",
+    "sample_candidates",
     "windowed_psd",
 ]

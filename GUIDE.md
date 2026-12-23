@@ -17,10 +17,37 @@ python -m pip install .
 python -c "from importlib.metadata import version; print(version('fluvialseis'))"
 ```
 
-The parity preview reports `0.1.0a2`. If you already have the built wheel,
-run `python -m pip install /path/to/fluvialseis-0.1.0a2-py3-none-any.whl`
+The local preview reports `0.1.0a3`. If you already have the built wheel,
+run `python -m pip install /path/to/fluvialseis-0.1.0a3-py3-none-any.whl`
 in your environment. The package uses NumPy and SciPy. R is only needed to
 regenerate R reference results.
+
+## Read a MiniSEED recording
+
+Install the reader with `python -m pip install ".[miniseed]"`. Check the
+recording's processing history before choosing the units. For a file already
+calibrated in micrometres per second, use the following example.
+
+```python
+from fluvialseis import read_velocity_mseed
+
+trace = read_velocity_mseed("velocity.mseed", units="um/s")
+print(trace.trace_id, trace.start_time_utc, trace.sample_rate_hz, trace.provenance)
+velocity_m_s = trace.samples_m_s
+```
+
+The reader multiplies `um/s` by 10⁻⁶ once. For `m/s`, it leaves the values
+unchanged. Applying that factor twice lowers the plotted power by 120 dB.
+Files must contain one continuous trace. Resolve gaps or multiple channels
+before running this workflow.
+
+For `units="counts"`, supply `inventory` as an ObsPy Inventory or a local
+StationXML path. The matching response must span the recording and agree
+with its sample rate. Set `pre_filt` to four increasing frequencies in Hz
+between zero and Nyquist. Choose the inner pair to cover the analysis band
+within the instrument's usable range. ObsPy removes the mean, tapers 5%,
+and removes the response to velocity without water-level clipping. Review
+the conversion and edge effects before interpreting the spectrum.
 
 ## Choose the spectrum convention
 
@@ -46,6 +73,48 @@ frequency 1, then labels the output from zero to Nyquist. The raw result
 exposes both `frequency_hz` for those labels and `fft_frequency_hz` for the
 transform bins. Keep observations and model inputs in an explicitly defined
 common convention when interpreting a fit.
+
+## Compare short and long windows
+
+For a continuous velocity trace longer than 600 seconds with coverage
+through 120 Hz, the two calculations serve different purposes.
+
+```python
+from fluvialseis import band_mean_db, eseis_spectrogram, sample_candidates
+
+welch = eseis_spectrogram(
+    trace.samples_m_s,
+    sample_rate_hz=trace.sample_rate_hz,
+    window_seconds=180,
+    overlap=0.5,
+    subwindow_seconds=60,
+    subwindow_overlap=0.5,
+)
+raw = eseis_spectrogram(
+    trace.samples_m_s,
+    sample_rate_hz=trace.sample_rate_hz,
+    window_seconds=600,
+    overlap=0,
+)
+low_band_db = band_mean_db(raw, frequency_range_hz=(5, 10))
+rows = sample_candidates(1000, h_w=(0.2, 2), q_s=(0, 5 / 2650), seed=2416)
+```
+
+For the short-window view, eseis averages four linear powers before
+converting to dB. The 60-second segments start at 0, 30, 60 and 90 seconds.
+A segment ending exactly at 180 seconds is omitted. The same boundary rule
+applies to the outer windows.
+
+Use the 600-second periodograms for inversion. Calculate band means before
+clipping. Each mean averages the dB values at the original frequency labels
+inside the band, including both endpoints. For a single smoothed spectrum,
+`eseis_spectrum(..., smoothing_bins=500)` averages linear power across
+frequency bins before you take `10 * np.log10(spectrum.power)`.
+
+The sampled rows can replace the fixed candidates below. The example
+divides a mass flux per unit width by sediment density to obtain m²/s.
+Save the ordered rows for comparisons across languages. R and NumPy draw
+different sequences even with the same seed.
 
 ## Run a fluvial inversion
 
@@ -161,14 +230,14 @@ and validation against independent observations.
 | R workflow operation | Python equivalent | Comparison scope |
 | --- | --- | --- |
 | `signal_spectrum` | `eseis_spectrum` | Default periodogram, running mean and linear/log frequency-grid resampling. Near-zero roundoff from the R running mean can differ. |
-| `signal_spectrogram` | `eseis_spectrogram` | Default serial periodogram, overlap, window alignment and historical frequency labels on finite traces. Python also masks missing-sample windows. |
-| Notebook `aux_clipspectrogram` | `clip_eseis_spectrogram` | Band clipping with FMM interpolation in dB. The audited helper is notebook code used alongside eseis. |
+| `signal_spectrogram` | `eseis_spectrogram` | Serial periodogram and Welch subwindows, overlap, alignment and historical frequency labels on finite traces. Python masks missing-sample windows. |
+| Notebook `aux_clipspectrogram` | `clip_eseis_spectrogram`, `band_mean_db` | FMM interpolation in dB or the inclusive band mean for `res=1`. |
 | `model_turbulence`, `model_bedload` | Same function names | Separate model powers on a common grid with the supported parametric grain-size distribution. |
 | `fmi_parameters`, `fmi_spectra` | `ModelCandidate`, `build_catalogue` | Explicit ordered rows, component mapping and linear power addition before dB. |
 | `fmi_inversion` | `fit_eseis_catalogue` | Unweighted dB scoring and first-row tie rule. R's `rmse` matrix corresponds to Python's per-bin `residual_db`. |
 
-The verified scope excludes R's random candidate generation, Welch and
-autoregressive spectra, waveform response removal, empirical grain-size
+The R comparison excludes R's random number generator, autoregressive
+spectra, waveform response removal, empirical grain-size
 distributions and other environmental-seismology workflows. [eseis 0.8.1
 manual and source](https://cran.r-project.org/package=eseis)
 
@@ -177,11 +246,21 @@ manual and source](https://cran.r-project.org/package=eseis)
 To run the package tests from the checkout:
 
 ```sh
-python -m pip install ".[test]"
+python -m pip install ".[test,miniseed]"
 python -m pytest
 ```
 
-The 67 tests cover analytic native PSDs, legacy spectra and interpolation,
+The 0.1.0a3 synthetic comparison used 1,801 seconds at 350 Hz. Python and
+R matched all 19 Welch window starts and all three 600-second starts.
+The maximum Welch difference was 5.69 × 10⁻¹⁴ dB. Across 1,000 shared model
+rows and 100 frequencies from 5 to 120 Hz, the maximum power difference
+was 9.59 × 10⁻⁸ dB. Both implementations selected the same rows in all
+three windows and recovered three known model spectra. The MiniSEED tests
+use synthetic waveforms and responses. Field calibration remains unverified.
+
+### Earlier 0.1.0a2 benchmark
+
+The 67 tests covered analytic native PSDs, legacy spectra and interpolation,
 gap and clock handling, component models, candidate ordering and inversion.
 The wheel and source distribution passed the suite on macOS arm64 with
 CPython 3.12, 3.13 and 3.14.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0a3 (unreleased)
+
+- Average overlapping periodograms in linear power for the eseis Welch workflow.
+- Summarize a frequency band as the mean of its dB values.
+- Draw repeatable catalogues from depth and volumetric flux ranges.
+- Read one continuous MiniSEED trace with the optional ObsPy dependency.
+  Require declared velocity units or a matching response and prefilter for counts.
+
 ## 0.1.0a2
 
 - Reproduce the scoped eseis 0.8.1 default periodogram, spectrogram and

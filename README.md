@@ -5,9 +5,10 @@ by rivers. It computes velocity power spectral densities (PSDs), models
 turbulence and bedload spectra, and finds the best match in an ordered
 catalogue of flow depths and bedload fluxes.
 
-Version 0.1.0a2 is a research preview for CPython 3.12–3.14. The package
-distribution and Python import are named `fluvialseis`. Pass waveform samples
-as arrays after reading and calibrating them with your seismic data tools.
+Version 0.1.0a3 is a research preview for CPython 3.12–3.14. The package
+distribution and Python import are named `fluvialseis`. Use calibrated
+velocity arrays or read a single continuous MiniSEED trace with the optional
+[ObsPy reader](GUIDE.md#read-a-miniseed-recording).
 
 See the [user guide](GUIDE.md) for a full inversion example, the R function
 mapping, and the numerical comparison results.
@@ -20,7 +21,8 @@ From a local checkout, run:
 python -m pip install .
 ```
 
-You can also install the built `fluvialseis-0.1.0a2-py3-none-any.whl` directly
+For MiniSEED support, run `python -m pip install ".[miniseed]"`.
+You can also install the built `fluvialseis-0.1.0a3-py3-none-any.whl` directly
 with pip. The runtime requires NumPy and SciPy and runs entirely in Python
 without an R installation or an internet connection once installed.
 
@@ -92,7 +94,9 @@ and independent field measurements.
 convention of `eseis` 0.8.1, including detrending, tapering and padding. In
 that convention, the reported bins are relabeled from zero to Nyquist. Use
 `fft_frequency_hz` when inspecting the actual retained FFT bins. The
-spectrogram omits an exactly terminal window. The clipping helper interpolates
+spectrogram omits an exactly terminal window. The [guide](GUIDE.md#compare-short-and-long-windows)
+shows how to average overlapping subwindows and summarize frequency bands.
+The clipping helper interpolates
 in dB with the cubic spline used by the reference workflow. Its end cubics
 also extrapolate, so choose a band within the measured frequency range.
 
@@ -161,7 +165,7 @@ known true depth or flux. [eseis source and manual](https://cran.r-project.org/p
 ## Development
 
 ```sh
-python -m pip install ".[test]"
+python -m pip install ".[test,miniseed]"
 python -m pytest
 python -m ruff check .
 python -m ruff format --check .

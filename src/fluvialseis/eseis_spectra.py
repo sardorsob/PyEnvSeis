@@ -202,11 +202,15 @@ def eseis_spectrogram(
     window_seconds: float,
     overlap: float = 0.5,
     start_time_seconds: float = 0.0,
+    subwindow_seconds: float | None = None,
+    subwindow_overlap: float = 0.5,
 ) -> EseisSpectrogram:
-    """Reproduce the eseis default periodogram spectrogram on a regular clock.
+    """Reproduce the eseis periodogram or Welch spectrogram on a regular clock.
 
-    An exactly terminal start is omitted per eseis. As a Python extension,
-    windows containing nonfinite samples are reported as invalid NaN rows.
+    With ``subwindow_seconds`` set, average subwindow periodograms in linear
+    power before converting to dB. The frequency axes follow those subwindows.
+    An exactly terminal start is omitted at both scales, as in eseis.
+    Outer windows containing nonfinite samples become invalid NaN rows.
     """
     samples = _samples(samples_m_s)
     sample_rate_hz = _finite_real(sample_rate_hz, "sample_rate_hz")
@@ -227,20 +231,84 @@ def eseis_spectrogram(
     if step == 0:
         raise ValueError("rounded overlap leaves no step between windows")
 
+    segment_size = size
+    substarts = range(1)
+    if subwindow_seconds is not None:
+        subwindow_seconds = _finite_real(subwindow_seconds, "subwindow_seconds")
+        subwindow_overlap = _finite_real(subwindow_overlap, "subwindow_overlap")
+        if not 0 <= subwindow_overlap < 1:
+            raise ValueError("subwindow_overlap must be in [0, 1)")
+        subsize_float = subwindow_seconds * sample_rate_hz
+        if not np.isfinite(subsize_float):
+            raise ValueError("subwindow length in samples must be finite")
+        segment_size = round(subsize_float)
+        if not 2 <= segment_size < size:
+            raise ValueError(
+                "rounded subwindow length must be at least 2 and shorter than the window"
+            )
+        substep = segment_size - round(segment_size * subwindow_overlap)
+        if substep == 0:
+            raise ValueError("rounded subwindow overlap leaves no step between subwindows")
+        substarts = range(0, size - segment_size, substep)
+
     starts = np.arange(0, samples.size - size, step, dtype=np.int64)
-    fft_size = next_fast_len(size)
+    fft_size = next_fast_len(segment_size)
     frequency, fft_frequency = _spectral_grid(fft_size, sample_rate_hz)
-    taper = _taper(size)
+    taper = _taper(segment_size)
     power_db = np.full((starts.size, frequency.size), np.nan)
     valid = np.zeros(starts.size, dtype=np.bool_)
     for row, start in enumerate(starts):
         segment = samples[start : start + size]
         if np.isfinite(segment).all():
             valid[row] = True
+            power = _pgram(segment[:segment_size], taper, fft_size) / len(substarts)
+            for inner in substarts[1:]:
+                subwindow = segment[inner : inner + segment_size]
+                power += _pgram(subwindow, taper, fft_size) / len(substarts)
             with np.errstate(divide="ignore"):
-                power_db[row] = 10 * np.log10(_pgram(segment, taper, fft_size))
+                power_db[row] = 10 * np.log10(power)
     time = start_time_seconds + starts.astype(np.float64) * (1 / sample_rate_hz)
     return EseisSpectrogram(frequency, starts, time, power_db, valid, fft_frequency)
+
+
+def _validate_spectrogram_shape(spectrogram: EseisSpectrogram, n_frequencies: int) -> None:
+    n_windows = spectrogram.start_samples.size
+    window_axis = (n_windows,)
+    if (
+        spectrogram.start_samples.shape != window_axis
+        or spectrogram.time_seconds.shape != window_axis
+        or spectrogram.valid.shape != window_axis
+        or spectrogram.power_db.shape != (n_windows, n_frequencies)
+    ):
+        raise ValueError("spectrogram arrays must match its time and frequency axes")
+
+
+def band_mean_db(
+    spectrogram: EseisSpectrogram, *, frequency_range_hz: tuple[float, float]
+) -> NDArray[np.float64]:
+    """Return one arithmetic mean in dB per time row, including both band edges.
+
+    Select existing frequency labels without interpolation. Invalid rows stay
+    NaN and zero power in a valid row retains its -inf dB value in the mean.
+    """
+    frequency = _frequency_grid(spectrogram.frequency_hz)
+    try:
+        low, high = frequency_range_hz
+    except (TypeError, ValueError) as error:
+        raise ValueError("frequency_range_hz must contain two frequency bounds") from error
+    low = _finite_real(low, "frequency_range_hz")
+    high = _finite_real(high, "frequency_range_hz")
+    if not 0 <= low < high:
+        raise ValueError("frequency_range_hz must contain two increasing frequency bounds")
+    _validate_spectrogram_shape(spectrogram, frequency.size)
+
+    band_bins = np.flatnonzero((frequency >= low) & (frequency <= high))
+    if band_bins.size == 0:
+        raise ValueError("frequency_range_hz contains no spectrogram bins")
+    result = np.full(spectrogram.start_samples.size, np.nan)
+    valid_rows = np.flatnonzero(spectrogram.valid)
+    result[valid_rows] = spectrogram.power_db[valid_rows[:, None], band_bins].mean(axis=1)
+    return result
 
 
 def clip_eseis_spectrogram(
@@ -260,18 +328,10 @@ def clip_eseis_spectrogram(
         raise ValueError("frequency_range_hz must contain two increasing frequency bounds")
     target = np.linspace(bounds[0], bounds[1], _positive_integer(resolution, "resolution", 2))
 
+    _validate_spectrogram_shape(spectrogram, source.size)
     n_windows = spectrogram.start_samples.size
-    window_axis = (n_windows,)
-    valid = spectrogram.valid
     power = spectrogram.power_db
-    if (
-        spectrogram.start_samples.shape != window_axis
-        or spectrogram.time_seconds.shape != window_axis
-        or valid.shape != window_axis
-        or power.shape != (n_windows, source.size)
-    ):
-        raise ValueError("spectrogram arrays must match its time and frequency axes")
-    valid = valid & np.isfinite(power).all(axis=1)
+    valid = spectrogram.valid & np.isfinite(power).all(axis=1)
     interpolated = np.full((n_windows, target.size), np.nan)
     for row in np.flatnonzero(valid):
         interpolated[row] = _fmm_spline(source, power[row], target)

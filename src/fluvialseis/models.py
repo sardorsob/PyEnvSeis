@@ -7,7 +7,7 @@ grain-size workflow of eseis 0.8.1. Frequencies are always explicit in Python.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from numbers import Real
+from numbers import Integral, Real
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -56,6 +56,46 @@ def _positive_frequency_grid(frequency_hz: ArrayLike) -> NDArray[np.float64]:
 def _finite_real(name: str, value: float) -> None:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not np.isfinite(value):
         raise ValueError(f"{name} must be a finite real scalar")
+
+
+def _sampling_bounds(name: str, bounds: tuple[float, float]) -> tuple[float, float]:
+    try:
+        low, high = bounds
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} must contain a lower and upper bound") from error
+    _finite_real(name, low)
+    _finite_real(name, high)
+    if low > high:
+        raise ValueError(f"{name} bounds must be in increasing order")
+    return float(low), float(high)
+
+
+def sample_candidates(
+    n: int, *, h_w: tuple[float, float], q_s: tuple[float, float], seed: int
+) -> tuple[ModelCandidate, ...]:
+    """Draw n uniform depths (m) and unit volumetric fluxes (m²/s).
+
+    Equal bounds fix the parameter. The generator draws all depths before
+    drawing all fluxes. Candidate IDs run from `candidate-1` through `candidate-n`.
+    """
+    if isinstance(n, bool) or not isinstance(n, Integral) or n < 1:
+        raise ValueError("n must be a positive integer")
+    if isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    min_depth, max_depth = _sampling_bounds("h_w", h_w)
+    min_flux, max_flux = _sampling_bounds("q_s", q_s)
+    if min_depth <= 0:
+        raise ValueError("h_w bounds must be strictly positive")
+    if min_flux < 0:
+        raise ValueError("q_s bounds must be nonnegative")
+
+    rng = np.random.default_rng(int(seed))
+    depths = rng.uniform(min_depth, max_depth, int(n))
+    fluxes = rng.uniform(min_flux, max_flux, int(n))
+    return tuple(
+        ModelCandidate(f"candidate-{index}", float(depth), float(flux))
+        for index, (depth, flux) in enumerate(zip(depths, fluxes, strict=True), start=1)
+    )
 
 
 def _positive_parameters(**values: float) -> None:
