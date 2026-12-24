@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0a5 (unreleased)
+
+- Estimate velocity power density from resampled instrument output with
+  `read_resampled_velocity_psd`. Declare the native rate, original response
+  and ObsPy Hann resampling explicitly. The historical eseis calculations
+  and the native-rate MiniSEED reader retain their existing behavior.
+
 ## 0.1.0a4 (unreleased)
 
 - Read a single MiniSEED file, ZIP or folder as time-ordered segments.

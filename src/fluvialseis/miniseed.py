@@ -1,4 +1,4 @@
-"""Read continuous MiniSEED segments as velocity with declared units."""
+"""Read and calibrate continuous MiniSEED segments with declared units."""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ from zipfile import ZipFile
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy import signal
+
+from .spectra import Spectrogram
 
 if TYPE_CHECKING:
     from obspy import Trace
@@ -65,6 +68,21 @@ class VelocityTrace:
     provenance: VelocityProvenance
 
 
+@dataclass(frozen=True)
+class ResampledVelocityPSD:
+    """Velocity PSD and calibration metadata for one continuous MiniSEED segment."""
+
+    psd: Spectrogram
+    sample_rate_hz: float
+    native_rate_hz: float
+    start_time_utc: datetime
+    trace_id: str
+    sample_count: int
+    window_samples: int
+    response_source: str
+    resampling: Literal["obspy_hann"]
+
+
 def _validated_pre_filt(corners: Sequence[float] | None, nyquist: float) -> PreFilter:
     message = "counts require four finite pre_filt corners with 0 < f1 < f2 < f3 < f4 < Nyquist"
     try:
@@ -78,7 +96,9 @@ def _validated_pre_filt(corners: Sequence[float] | None, nyquist: float) -> PreF
     return float(f1), float(f2), float(f3), float(f4)
 
 
-def _matching_response(trace: Trace, inventory: Inventory) -> Response:
+def _matching_response(
+    trace: Trace, inventory: Inventory, *, native_rate_hz: float | None = None
+) -> Response:
     stats = trace.stats
     overlapping = []
     for network in inventory:
@@ -108,16 +128,16 @@ def _matching_response(trace: Trace, inventory: Inventory) -> Response:
     channel, start, end = overlapping[0]
     if start > stats.starttime.ns or end < stats.endtime.ns:
         raise ValueError(f"matching response epoch must cover the entire trace for {trace.id}")
-    if channel.sample_rate is None or not isclose(
-        channel.sample_rate, stats.sampling_rate, rel_tol=1e-6
-    ):
-        raise ValueError(f"matching response sample rate differs from MiniSEED for {trace.id}")
+    expected_rate = stats.sampling_rate if native_rate_hz is None else native_rate_hz
+    if channel.sample_rate is None or not isclose(channel.sample_rate, expected_rate, rel_tol=1e-6):
+        rate_source = "MiniSEED" if native_rate_hz is None else "the declared native_rate_hz"
+        raise ValueError(f"matching response sample rate differs from {rate_source} for {trace.id}")
     if channel.response is None:
         raise ValueError(f"matching channel has no instrument response for {trace.id}")
     return channel.response
 
 
-def _remove_response(trace: Trace, response: Response, corners: PreFilter) -> None:
+def _validate_response_stages(response: Response) -> None:
     from obspy.core.inventory import PolynomialResponseStage
 
     sensitivity = response.instrument_sensitivity
@@ -148,20 +168,25 @@ def _remove_response(trace: Trace, response: Response, corners: PreFilter) -> No
     ) or (last.output_units is not None and last.output_units.upper() not in _COUNT_UNITS):
         raise ValueError("instrument response stage units conflict with overall sensitivity")
 
+
+def _validate_reported_sensitivity(response: Response) -> None:
+    # Evalresp reports a 5% sensitivity discrepancy on native stderr.
+    sensitivity = response.instrument_sensitivity
+    native_length_unit = sensitivity.input_units.upper().split("/")[0]
+    reported_gain = sensitivity.value * _UNIT_PREFIX_SCALE[native_length_unit]
+    stage_gain = abs(
+        response.get_evalresp_response_for_frequencies([sensitivity.frequency], output="DEF")[0]
+    )
+    if not isclose(reported_gain, stage_gain, rel_tol=0.05):
+        raise ValueError("reported instrument sensitivity conflicts with response stages")
+
+
+def _remove_response(trace: Trace, response: Response, corners: PreFilter) -> None:
+    _validate_response_stages(response)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
-            # Evalresp reports a 5% sensitivity discrepancy on native stderr.
-            # Check the same physical quantity explicitly before using the response.
-            native_length_unit = sensitivity.input_units.upper().split("/")[0]
-            reported_gain = sensitivity.value * _UNIT_PREFIX_SCALE[native_length_unit]
-            stage_gain = abs(
-                response.get_evalresp_response_for_frequencies(
-                    [sensitivity.frequency], output="DEF"
-                )[0]
-            )
-            if not isclose(reported_gain, stage_gain, rel_tol=0.05):
-                raise ValueError("reported instrument sensitivity conflicts with response stages")
+            _validate_reported_sensitivity(response)
             # Check invertibility within the declared passband before ObsPy's
             # inverse can silently set zero response bins to zero.
             gain = response.get_evalresp_response_for_frequencies(
@@ -458,3 +483,149 @@ def read_velocity_segments(
     segments = tuple(_continuous_traces(_read_collection(Path(path))))
     calibration = _load_inventory(inventory) if inventory is not None else None
     return tuple(_as_velocity(trace, units, calibration, pre_filt) for trace in segments)
+
+
+def _resampled_psd(
+    trace: Trace,
+    response: Response,
+    native_rate_hz: float,
+    window_samples: int,
+    frequency_range_hz: tuple[float, float],
+) -> Spectrogram:
+    sample_rate_hz = float(trace.stats.sampling_rate)
+    samples = _finite_samples(trace)
+    window_count = samples.size // window_samples
+    if window_count == 0:
+        raise ValueError(
+            f"segment {trace.id} at {trace.stats.starttime} has no complete PSD window"
+        )
+
+    frequency = np.fft.rfftfreq(window_samples, d=1 / sample_rate_hz)
+    low_hz, high_hz = frequency_range_hz
+    retained = slice(frequency.searchsorted(low_hz), frequency.searchsorted(high_hz, side="right"))
+    frequency = frequency[retained]
+    if frequency.size == 0:
+        raise ValueError("frequency_range_hz contains no PSD frequency bins")
+
+    _validate_response_stages(response)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            _validate_reported_sensitivity(response)
+            gain = response.get_evalresp_response_for_frequencies(frequency, output="VEL")
+    except Exception as exc:
+        raise ValueError(f"could not evaluate instrument response for {trace.id}: {exc}") from exc
+    # ObsPy's Hann weight multiplies Fourier amplitudes on the native frequency grid.
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        power_gain = (np.abs(gain) * np.cos(np.pi * (frequency / native_rate_hz)) ** 2) ** 2
+    if not np.isfinite(power_gain).all() or np.any(power_gain <= 0):
+        raise ValueError(
+            f"response power gain is zero or nonfinite at retained bins for {trace.id}"
+        )
+
+    windows = samples[: window_count * window_samples].reshape(window_count, window_samples)
+    taper = signal.windows.hann(window_samples, sym=False)
+    power = np.empty((window_count, frequency.size), dtype=np.float64)
+    # Batch the detrend and FFT with bounded temporary arrays for long recordings.
+    batch_windows = max(1, 2**20 // window_samples)
+    for start in range(0, window_count, batch_windows):
+        rows = slice(start, start + batch_windows)
+        _, counts_power = signal.periodogram(
+            windows[rows], fs=sample_rate_hz, window=taper, detrend="linear", scaling="density"
+        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            power[rows] = counts_power[:, retained] / power_gain
+        if not np.isfinite(power[rows]).all():
+            raise ValueError(f"calibrated PSD has nonfinite power for {trace.id}")
+    return Spectrogram(
+        frequency,
+        np.arange(window_count, dtype=np.int64) * window_samples,
+        power,
+        np.ones(window_count, dtype=np.bool_),
+    )
+
+
+def read_resampled_velocity_psd(
+    path: str | PathLike[str],
+    *,
+    inventory: Inventory | str | PathLike[str],
+    native_rate_hz: float,
+    resampling: Literal["obspy_hann"],
+    units: Literal["counts"],
+    window_seconds: float = 2.0,
+    frequency_range_hz: tuple[float, float] = (1.0, 100.0),
+) -> tuple[ResampledVelocityPSD, ...]:
+    """Calibrate downsampled counts to velocity PSD in (m/s)²/Hz.
+
+    Accepts local MiniSEED files, ZIPs and folders using the same segment
+    rules as `read_velocity_segments`. Declare `units="counts"` and
+    `resampling="obspy_hann"` for data downsampled with ObsPy's Hann Fourier
+    resampler without additional filtering. The StationXML response must
+    cover each whole segment and match `native_rate_hz`.
+
+    Use complete, nonoverlapping windows at the delivered sample rate with
+    linear detrending and a periodic Hann taper. Retain true FFT bins within
+    the inclusive frequency interval strictly below delivered Nyquist and
+    above DC. Correct each retained bin for the velocity response and native
+    Hann resampling weight. Window starts are relative to each segment.
+    """
+    if units != "counts":
+        raise ValueError("resampled velocity PSD requires units='counts'")
+    if resampling != "obspy_hann":
+        raise ValueError("resampled velocity PSD requires resampling='obspy_hann'")
+    _validate_units(units, inventory, None)
+    for name, value in (("native_rate_hz", native_rate_hz), ("window_seconds", window_seconds)):
+        if (
+            not isinstance(value, Real)
+            or isinstance(value, bool)
+            or not isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"{name} must be finite and positive")
+
+    traces = _read_collection(Path(path))
+    sample_rate_hz = float(traces[0].stats.sampling_rate)
+    if native_rate_hz <= sample_rate_hz:
+        raise ValueError("native_rate_hz must be higher than the delivered sample rate")
+    requested_samples = window_seconds * sample_rate_hz
+    if not isfinite(requested_samples):
+        raise ValueError("window_seconds must give a finite integer number of delivered samples")
+    window_samples = round(requested_samples)
+    if window_samples < 2 or not isclose(
+        requested_samples, window_samples, rel_tol=0, abs_tol=1e-9
+    ):
+        raise ValueError(
+            "window_seconds must give an integer number of at least two delivered samples"
+        )
+
+    range_error = "frequency_range_hz must satisfy 0 < low < high < delivered Nyquist"
+    try:
+        low_hz, high_hz = frequency_range_hz
+    except (TypeError, ValueError):
+        raise ValueError(range_error) from None
+    if not all(
+        isinstance(f, Real) and not isinstance(f, bool) and isfinite(f) for f in (low_hz, high_hz)
+    ):
+        raise ValueError(range_error)
+    if not 0 < low_hz < high_hz < sample_rate_hz / 2:
+        raise ValueError(range_error)
+
+    metadata, source = _load_inventory(inventory)
+    result = []
+    for trace in _continuous_traces(traces):
+        response = _matching_response(trace, metadata, native_rate_hz=native_rate_hz)
+        psd = _resampled_psd(trace, response, native_rate_hz, window_samples, (low_hz, high_hz))
+        result.append(
+            ResampledVelocityPSD(
+                psd=psd,
+                sample_rate_hz=sample_rate_hz,
+                native_rate_hz=float(native_rate_hz),
+                start_time_utc=trace.stats.starttime.datetime.replace(tzinfo=UTC),
+                trace_id=trace.id,
+                sample_count=trace.stats.npts,
+                window_samples=window_samples,
+                response_source=source,
+                resampling=resampling,
+            )
+        )
+    return tuple(result)

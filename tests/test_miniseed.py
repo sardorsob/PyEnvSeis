@@ -7,8 +7,9 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import numpy as np
 import pytest
 
-from fluvialseis import read_velocity_segments
+from fluvialseis import ResampledVelocityPSD, read_resampled_velocity_psd, read_velocity_segments
 from fluvialseis.miniseed import VelocityProvenance, read_velocity_mseed
+from fluvialseis.spectra import windowed_psd
 
 _SAMPLE_RATE = 100.0
 _GAIN = 1e8
@@ -386,3 +387,176 @@ def test_collection_checks_zip_metadata_size(tmp_path, monkeypatch):
     monkeypatch.setattr(miniseed, "_MAX_ZIP_METADATA_BYTES", 100)
     with pytest.raises(ValueError, match="ZIP metadata exceeds the size limit"):
         read_velocity_segments(zipped, units="m/s")
+
+
+@pytest.mark.parametrize(("input_units", "tone_hz"), [("M/S", 90), ("M/S**2", 30)])
+def test_resampled_counts_recover_known_velocity_psd(
+    trace, inventory, tmp_path, input_units, tone_hz
+):
+    from obspy.core.inventory import Response
+
+    native_rate, delivered_rate = 1000, 350
+    amplitude = 2e-4
+    trace.stats.sampling_rate = native_rate
+    time = np.arange(10_100) / native_rate
+    omega = 2 * np.pi * tone_hz
+    motion = amplitude * np.sin(omega * time)
+    if input_units == "M/S**2":
+        motion = amplitude * omega * np.cos(omega * time)
+    trace.data = (_GAIN * motion).astype(np.float32)
+    trace.resample(delivered_rate, window="hann", no_filter=True)
+    trace.data = trace.data.astype(np.float32)
+    waveform = tmp_path / "downsampled.mseed"
+    trace.write(str(waveform), format="MSEED")
+    channel = inventory[0][0][0]
+    channel.sample_rate = native_rate
+    channel.response = Response.from_paz(
+        [], [], _GAIN, input_units=input_units, output_units="COUNTS"
+    )
+    stationxml = tmp_path / "station.xml"
+    inventory.write(str(stationxml), format="STATIONXML", validate=True)
+
+    (segment,) = read_resampled_velocity_psd(
+        waveform,
+        inventory=stationxml,
+        native_rate_hz=native_rate,
+        units="counts",
+        resampling="obspy_hann",
+    )
+    assert isinstance(segment, ResampledVelocityPSD)
+    assert segment.sample_rate_hz == delivered_rate
+    assert segment.native_rate_hz == native_rate
+    assert segment.start_time_utc == datetime(2024, 7, 26, 12, microsecond=123456, tzinfo=UTC)
+    assert segment.trace_id == "XX.1234..GPZ"
+    assert segment.sample_count == 3_535
+    assert segment.window_samples == 700
+    assert segment.response_source == str(stationxml)
+    assert segment.resampling == "obspy_hann"
+    np.testing.assert_array_equal(segment.psd.frequency_hz, np.arange(1, 100.5, 0.5))
+    np.testing.assert_array_equal(segment.psd.start_samples, [0, 700, 1400, 2100, 2800])
+    np.testing.assert_array_equal(segment.psd.valid, np.ones(5, dtype=bool))
+
+    velocity = amplitude * np.sin(omega * np.arange(3_535) / delivered_rate)
+    ideal = windowed_psd(
+        velocity,
+        sample_rate_hz=delivered_rate,
+        window_samples=700,
+        step_samples=700,
+        detrend="linear",
+    )
+    peak = np.flatnonzero(segment.psd.frequency_hz == tone_hz).item()
+    expected_peak = np.flatnonzero(ideal.frequency_hz == tone_hz).item()
+    np.testing.assert_array_equal(np.argmax(segment.psd.power, axis=1), [peak] * 5)
+    np.testing.assert_allclose(segment.psd.power[:, peak], ideal.power[:, expected_peak], rtol=2e-6)
+
+    # Allow 0.1% for taper leakage into neighboring bins with different response gains.
+    df = segment.psd.frequency_hz[1] - segment.psd.frequency_hz[0]
+    np.testing.assert_allclose(segment.psd.power.sum(axis=1) * df, amplitude**2 / 2, rtol=1e-3)
+
+
+@pytest.fixture
+def resampled_options(inventory):
+    inventory[0][0][0].sample_rate = 200
+    return {
+        "inventory": inventory,
+        "native_rate_hz": 200,
+        "units": "counts",
+        "resampling": "obspy_hann",
+        "frequency_range_hz": (1, 45),
+    }
+
+
+def test_resampled_collection_joins_adjacent_inputs_and_keeps_gaps(
+    trace, tmp_path, resampled_options
+):
+    first = tmp_path / "first.mseed"
+    _write_part(trace, first, trace.data[:125], 0)
+    second = tmp_path / "second.mseed"
+    _write_part(trace, second, trace.data[125:430], 125)
+    zipped = tmp_path / "waveforms.zip"
+    with ZipFile(zipped, "w") as archive:
+        archive.write(second, "nested/second.mseed")
+        archive.write(first, "nested/first.mseed")
+    first.unlink()
+    second.unlink()
+    late = _write_part(trace, tmp_path / "late.mseed", trace.data[450:700], 450)
+
+    early, later = read_resampled_velocity_psd(tmp_path, **resampled_options)
+    assert (early.sample_count, later.sample_count) == (430, 250)
+    assert later.start_time_utc == late.stats.starttime.datetime.replace(tzinfo=UTC)
+    assert early.start_time_utc < later.start_time_utc
+    assert early.response_source == "Inventory"
+    np.testing.assert_array_equal(early.psd.start_samples, [0, 200])
+    np.testing.assert_array_equal(later.psd.start_samples, [0])
+
+    _write_part(trace, tmp_path / "short.mseed", trace.data[730:750], 730)
+    with pytest.raises(ValueError, match="no complete PSD window"):
+        read_resampled_velocity_psd(tmp_path, **resampled_options)
+
+
+@pytest.mark.parametrize("name", ["units", "resampling"])
+def test_resampled_requires_explicit_mode(mseed, resampled_options, name):
+    del resampled_options[name]
+    with pytest.raises(TypeError, match=name):
+        read_resampled_velocity_psd(mseed, **resampled_options)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("units", "m/s", "units='counts'"),
+        ("resampling", "unknown", "resampling='obspy_hann'"),
+        ("native_rate_hz", np.inf, "native_rate_hz must be finite"),
+        ("native_rate_hz", 100, "higher than the delivered sample rate"),
+        ("native_rate_hz", 201, "differs from the declared native_rate_hz"),
+        ("window_seconds", 2.005, "integer number"),
+        ("window_seconds", True, "window_seconds must be finite"),
+        ("frequency_range_hz", (0, 45), "delivered Nyquist"),
+        ("frequency_range_hz", (1, 50), "delivered Nyquist"),
+        ("frequency_range_hz", (45, 45), "delivered Nyquist"),
+        ("frequency_range_hz", (1.1, 1.2), "no PSD frequency bins"),
+    ],
+)
+def test_resampled_rejects_invalid_options(mseed, resampled_options, name, value, message):
+    resampled_options[name] = value
+    with pytest.raises(ValueError, match=message):
+        read_resampled_velocity_psd(mseed, **resampled_options)
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("ambiguous", "unambiguous matching response epoch"),
+        ("partial", "cover the entire trace"),
+        ("non_motion", "ground motion to counts"),
+        ("zero_bin", "zero or nonfinite at retained bins"),
+    ],
+)
+def test_resampled_rejects_invalid_calibration(
+    mseed, trace, inventory, resampled_options, monkeypatch, defect, message
+):
+    station = inventory[0][0]
+    channel = station[0]
+    if defect == "ambiguous":
+        duplicate = channel.copy()
+        duplicate.start_date = trace.stats.endtime - 1
+        station.channels.append(duplicate)
+    elif defect == "partial":
+        channel.end_date = trace.stats.endtime - 0.01
+    elif defect == "non_motion":
+        channel.response.instrument_sensitivity.input_units = "PA"
+    else:
+        evaluate = channel.response.get_evalresp_response_for_frequencies
+
+        def with_zero_bin(frequencies, *, output):
+            gain = evaluate(frequencies, output=output)
+            if output == "VEL":
+                gain[-1] = 0
+            return gain
+
+        monkeypatch.setattr(
+            channel.response, "get_evalresp_response_for_frequencies", with_zero_bin
+        )
+
+    with pytest.raises(ValueError, match=message):
+        read_resampled_velocity_psd(mseed, **resampled_options)

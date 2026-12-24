@@ -17,8 +17,8 @@ python -m pip install .
 python -c "from importlib.metadata import version; print(version('fluvialseis'))"
 ```
 
-The local preview reports `0.1.0a4`. If you already have the built wheel,
-run `python -m pip install /path/to/fluvialseis-0.1.0a4-py3-none-any.whl`
+The local preview reports `0.1.0a5`. If you already have the built wheel,
+run `python -m pip install /path/to/fluvialseis-0.1.0a5-py3-none-any.whl`
 in your environment. The package uses NumPy and SciPy. R is only needed to
 regenerate R reference results.
 
@@ -77,6 +77,55 @@ settings independently. For large data sets, use smaller batches with
 explicit boundaries. The reader holds the decoded traces in memory and
 limits individual files and ZIPs to 512 MiB, with a 2 GiB total limit on
 uncompressed waveform files, including duplicates.
+
+### Estimate velocity power after resampling
+
+Use this path only for recordings on the original instrument output scale
+that were downsampled with the default Fourier Hann window in ObsPy.
+Confirm the processing history first. The example uses a 350 Hz recording
+and the 1,000 Hz response for the original channel and recording date.
+Change both paths to your local files.
+
+```python
+import numpy as np
+from fluvialseis import read_resampled_velocity_psd
+
+segments = read_resampled_velocity_psd(
+    "recordings.zip",
+    inventory="station.xml",
+    units="counts",
+    native_rate_hz=1000,
+    resampling="obspy_hann",
+    window_seconds=2,
+    frequency_range_hz=(1, 100),
+)
+for segment in segments:
+    psd = segment.psd
+    band = (psd.frequency_hz >= 80) & (psd.frequency_hz <= 100)
+    mean_density = psd.power[:, band].mean(axis=1)
+    print(segment.start_time_utc, np.median(mean_density), "(m/s)²/Hz")
+```
+
+Each row contains the one-sided velocity power density of one complete
+nonoverlapping window. Divide `psd.start_samples` by `segment.sample_rate_hz`
+for seconds since the start of that segment. The example averages linear
+density across frequency, then takes the median over time. Integrating
+density across a band would give power in (m/s)².
+
+The reader detrends each window and applies a Hann taper before estimating
+power. Separately, it accounts for the **earlier resampling**. At frequency
+`f` Hz, it divides the measured density by
+`abs(R_vel(f))² × cos(πf / native_rate_hz)⁴`, where `R_vel` is the
+StationXML response for velocity. The cosine term is the square
+of the amplitude weight `cos²(πf / native_rate_hz)`. No fitted gain is used.
+
+Choose a positive band strictly below the delivered Nyquist frequency and
+within the instrument’s usable range. The correction assumes matching
+Fourier grids and no other filtering or gain changes. It estimates power
+within the retained band. It cannot restore missing high frequencies,
+phase or the original waveform. For samples already converted to ground
+velocity, use `windowed_psd` directly. For native counts, use the
+response removal and prefilter described above.
 
 ## Choose the spectrum convention
 
