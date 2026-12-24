@@ -17,8 +17,8 @@ python -m pip install .
 python -c "from importlib.metadata import version; print(version('fluvialseis'))"
 ```
 
-The local preview reports `0.1.0a3`. If you already have the built wheel,
-run `python -m pip install /path/to/fluvialseis-0.1.0a3-py3-none-any.whl`
+The local preview reports `0.1.0a4`. If you already have the built wheel,
+run `python -m pip install /path/to/fluvialseis-0.1.0a4-py3-none-any.whl`
 in your environment. The package uses NumPy and SciPy. R is only needed to
 regenerate R reference results.
 
@@ -38,8 +38,8 @@ velocity_m_s = trace.samples_m_s
 
 The reader multiplies `um/s` by 10⁻⁶ once. For `m/s`, it leaves the values
 unchanged. Applying that factor twice lowers the plotted power by 120 dB.
-Files must contain one continuous trace. Resolve gaps or multiple channels
-before running this workflow.
+Each file must contain a single continuous trace. For a recording split
+across files, use the collection reader below.
 
 For `units="counts"`, supply `inventory` as an ObsPy Inventory or a local
 StationXML path. The matching response must span the recording and agree
@@ -48,6 +48,35 @@ between zero and Nyquist. Choose the inner pair to cover the analysis band
 within the instrument's usable range. ObsPy removes the mean, tapers 5%,
 and removes the response to velocity without water-level clipping. Review
 the conversion and edge effects before interpreting the spectrum.
+
+### Read a folder or ZIP
+
+Change the path and declare the units of the input samples. The following
+example assumes a folder of calibrated m/s files from one channel.
+
+```python
+from fluvialseis import read_velocity_segments
+
+segments = read_velocity_segments("recordings", units="m/s")
+for index, segment in enumerate(segments):
+    seconds = segment.samples_m_s.size / segment.sample_rate_hz
+    print(index, segment.trace_id, segment.start_time_utc, seconds)
+```
+
+You can also pass one ZIP or a single MiniSEED file. The reader scans a
+folder's immediate `.mseed` and `.zip` files and reads MiniSEED members
+inside ZIPs without extracting them. It orders traces by UTC header time,
+skips byte-identical copies with a warning and rejects conflicting overlaps
+or mixed trace IDs and rates. A gap starts a new segment. Analyze each
+segment separately so that no spectral window crosses a gap.
+
+For counts, supply the same inventory and prefilter arguments as above.
+The reader joins adjacent samples before removing the response. A single
+response epoch must cover each segment. Process separate acquisition
+settings independently. For large data sets, use smaller batches with
+explicit boundaries. The reader holds the decoded traces in memory and
+limits individual files and ZIPs to 512 MiB, with a 2 GiB total limit on
+uncompressed waveform files, including duplicates.
 
 ## Choose the spectrum convention
 

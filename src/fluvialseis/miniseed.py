@@ -1,16 +1,22 @@
-"""Read a single continuous MiniSEED trace as velocity with declared units."""
+"""Read continuous MiniSEED segments as velocity with declared units."""
 
 from __future__ import annotations
 
+import os
+import stat
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
+from io import BufferedReader, BytesIO, FileIO
 from math import isclose, isfinite
 from numbers import Real
 from os import PathLike
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path, PurePosixPath
+from typing import IO, TYPE_CHECKING, Literal
+from zipfile import ZipFile
 
 import numpy as np
 from numpy.typing import NDArray
@@ -30,6 +36,11 @@ _MOTION_UNITS = {
     for suffix in ("", "/S", "/SEC", "/S**2", "/(S**2)", "/SEC**2", "/(SEC**2)")
 } | {"M/S/S"}
 _COUNT_UNITS = {"COUNT", "COUNTS"}
+_MAX_ARCHIVE_BYTES = 512 * 1024**2
+_MAX_ZIP_METADATA_BYTES = 8 * 1024**2
+_MAX_WAVEFORM_BYTES = 512 * 1024**2
+_MAX_TOTAL_WAVEFORM_BYTES = 2 * 1024**3
+_MAX_ENTRIES = 10_000
 
 
 @dataclass(frozen=True)
@@ -177,6 +188,87 @@ def _finite_samples(trace: Trace) -> NDArray[np.float64]:
     return samples
 
 
+def _validate_units(
+    units: VelocityUnits,
+    inventory: Inventory | str | PathLike[str] | None,
+    pre_filt: Sequence[float] | None,
+) -> None:
+    if units not in ("m/s", "um/s", "counts"):
+        raise ValueError("units must be 'm/s', 'um/s', or 'counts'")
+    if units == "counts" and inventory is None:
+        raise ValueError("counts require a matching Inventory or StationXML path")
+    if units != "counts" and (inventory is not None or pre_filt is not None):
+        raise ValueError("inventory and pre_filt are only valid for counts")
+
+
+def _read_trace(waveform: IO[bytes] | Path) -> Trace:
+    try:
+        from obspy import read
+    except ImportError as exc:
+        raise ImportError(
+            "Reading MiniSEED requires ObsPy. Install fluvialseis[miniseed]."
+        ) from exc
+
+    opened = waveform.open("rb") if isinstance(waveform, Path) else nullcontext(waveform)
+    with opened as source, warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        stream = read(source, format="MSEED")
+    if len(stream) != 1:
+        raise ValueError("MiniSEED must contain exactly one continuous trace without gaps")
+    trace = stream[0]
+    sample_rate = float(trace.stats.sampling_rate)
+    if not isfinite(sample_rate) or sample_rate <= 0:
+        raise ValueError("MiniSEED sample rate must be positive and finite")
+    _finite_samples(trace)
+    return trace
+
+
+def _load_inventory(
+    inventory: Inventory | str | PathLike[str],
+) -> tuple[Inventory, str]:
+    from obspy import read_inventory
+    from obspy.core.inventory import Inventory
+
+    if isinstance(inventory, (str, PathLike)):
+        inventory_path = Path(inventory)
+        with inventory_path.open("rb") as stationxml:
+            return read_inventory(stationxml, format="STATIONXML"), str(inventory_path)
+    if not isinstance(inventory, Inventory):
+        raise TypeError("inventory must be an ObsPy Inventory or StationXML path")
+    return inventory, "Inventory"
+
+
+def _as_velocity(
+    trace: Trace,
+    units: VelocityUnits,
+    calibration: tuple[Inventory, str] | None,
+    pre_filt: Sequence[float] | None,
+) -> VelocityTrace:
+    sample_rate = float(trace.stats.sampling_rate)
+    if units == "counts":
+        assert calibration is not None
+        inventory, source = calibration
+        corners = _validated_pre_filt(pre_filt, sample_rate / 2)
+        _remove_response(trace, _matching_response(trace, inventory), corners)
+        samples = _finite_samples(trace)
+        provenance = VelocityProvenance(
+            units, "remove_response", pre_filt=corners, response_source=source
+        )
+    else:
+        scale = 1e-6 if units == "um/s" else 1.0
+        samples = _finite_samples(trace) * scale
+        provenance = VelocityProvenance(
+            units, "scale" if units == "um/s" else "identity", scale_factor=scale
+        )
+    return VelocityTrace(
+        samples,
+        sample_rate,
+        trace.id,
+        trace.stats.starttime.datetime.replace(tzinfo=UTC),
+        provenance,
+    )
+
+
 def read_velocity_mseed(
     path: str | PathLike[str],
     *,
@@ -192,57 +284,177 @@ def read_velocity_mseed(
     removal and 5% cosine taper, with the specified prefilter and no water
     level. The trace keeps its native sample rate and full sample span.
     """
-    if units not in ("m/s", "um/s", "counts"):
-        raise ValueError("units must be 'm/s', 'um/s', or 'counts'")
-    if units == "counts" and inventory is None:
-        raise ValueError("counts require a matching Inventory or StationXML path")
-    if units != "counts" and (inventory is not None or pre_filt is not None):
-        raise ValueError("inventory and pre_filt are only valid for counts")
+    _validate_units(units, inventory, pre_filt)
+    trace = _read_trace(Path(path))
+    calibration = _load_inventory(inventory) if inventory is not None else None
+    return _as_velocity(trace, units, calibration, pre_filt)
 
-    try:
-        from obspy import read, read_inventory
-        from obspy.core.inventory import Inventory
-    except ImportError as exc:
-        raise ImportError(
-            "Reading MiniSEED requires ObsPy. Install fluvialseis[miniseed]."
-        ) from exc
 
-    with Path(path).open("rb") as waveform, warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)
-        stream = read(waveform, format="MSEED")
-    if len(stream) != 1:
-        raise ValueError("MiniSEED must contain exactly one continuous trace without gaps")
-    trace = stream[0]
-    sample_rate = float(trace.stats.sampling_rate)
-    if not isfinite(sample_rate) or sample_rate <= 0:
-        raise ValueError("MiniSEED sample rate must be positive and finite")
-    samples = _finite_samples(trace)
-    if units == "counts":
-        corners = _validated_pre_filt(pre_filt, sample_rate / 2)
-        if isinstance(inventory, (str, PathLike)):
-            inventory_path = Path(inventory)
-            source = str(inventory_path)
-            with inventory_path.open("rb") as stationxml:
-                inventory = read_inventory(stationxml, format="STATIONXML")
-        else:
-            source = "Inventory"
-        if not isinstance(inventory, Inventory):
-            raise TypeError("inventory must be an ObsPy Inventory or StationXML path")
-        _remove_response(trace, _matching_response(trace, inventory), corners)
-        samples = _finite_samples(trace)
-        provenance = VelocityProvenance(
-            units, "remove_response", pre_filt=corners, response_source=source
-        )
+@contextmanager
+def _open_regular(path: Path) -> Iterator[FileIO]:
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"waveform source must be a regular file: {path}")
+
+    def open_file(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", buffering=0, opener=open_file) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError(f"waveform source must be a regular file: {path}")
+        yield source
+
+
+class _ArchiveReader(BufferedReader):
+    # ZipFile reads the entire central directory before exposing member counts.
+    opening_archive = True
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        if not self.opening_archive:
+            return super().read(size)
+        if size is not None and size > _MAX_ZIP_METADATA_BYTES:
+            raise ValueError("ZIP metadata exceeds the size limit")
+        if size is not None and size >= 0:
+            return super().read(size)
+        data = super().read(_MAX_ZIP_METADATA_BYTES + 1)
+        if len(data) > _MAX_ZIP_METADATA_BYTES:
+            raise ValueError("ZIP metadata exceeds the size limit")
+        return data
+
+
+def _waveform_files(path: Path) -> Iterator[Path]:
+    if path.is_symlink():
+        raise ValueError(f"waveform source must not be a symlink: {path}")
+    if not path.exists():
+        raise FileNotFoundError(path)
+    if path.is_dir():
+        for index, entry in enumerate(path.iterdir()):
+            if index >= _MAX_ENTRIES:
+                raise ValueError("waveform folder has too many entries")
+            if (
+                entry.suffix.lower() in {".zip", ".mseed"}
+                and not entry.name.startswith(".")
+                and (entry.is_symlink() or not entry.is_dir())
+            ):
+                yield entry
     else:
-        scale = 1e-6 if units == "um/s" else 1.0
-        samples = samples * scale
-        provenance = VelocityProvenance(
-            units, "scale" if units == "um/s" else "identity", scale_factor=scale
-        )
-    return VelocityTrace(
-        samples,
-        sample_rate,
-        trace.id,
-        trace.stats.starttime.datetime.replace(tzinfo=UTC),
-        provenance,
-    )
+        yield path
+
+
+def _waveform_members(path: Path) -> Iterator[tuple[str, int, IO[bytes]]]:
+    with _open_regular(path) as source:
+        size = os.fstat(source.fileno()).st_size
+        if path.suffix.lower() != ".zip":
+            yield str(path), size, source
+            return
+        if size > _MAX_ARCHIVE_BYTES:
+            raise ValueError(f"ZIP exceeds the compressed size limit: {path}")
+        with _ArchiveReader(source) as reader, ZipFile(reader) as archive:
+            reader.opening_archive = False
+            if len(archive.infolist()) > _MAX_ENTRIES:
+                raise ValueError(f"ZIP has too many entries: {path}")
+            for member in archive.infolist():
+                name = PurePosixPath(member.filename)
+                if member.is_dir() or name.suffix.lower() != ".mseed":
+                    continue
+                if any(part.startswith(".") and part != ".." for part in name.parts):
+                    continue
+                if "__MACOSX" in name.parts:
+                    continue
+                mode = stat.S_IFMT(member.external_attr >> 16)
+                if (
+                    name.is_absolute()
+                    or ".." in name.parts
+                    or ":" in member.filename
+                    or "\\" in member.filename
+                    or mode not in (0, stat.S_IFREG)
+                    or member.flag_bits & 1
+                ):
+                    raise ValueError(f"unsafe MiniSEED ZIP member: {member.filename!r}")
+                with archive.open(member) as waveform:
+                    yield f"{path}!{member.filename}", member.file_size, waveform
+
+
+def _read_collection(path: Path) -> list[Trace]:
+    traces: list[Trace] = []
+    seen: set[bytes] = set()
+    total = duplicates = 0
+    members = (member for file in _waveform_files(path) for member in _waveform_members(file))
+    for index, (label, size, waveform) in enumerate(members):
+        if index >= _MAX_ENTRIES:
+            raise ValueError("MiniSEED collection has too many waveform inputs")
+        total += size
+        if size > _MAX_WAVEFORM_BYTES or total > _MAX_TOTAL_WAVEFORM_BYTES:
+            raise ValueError(f"MiniSEED collection exceeds waveform size limits at {label}")
+        data = waveform.read(size + 1)
+        if len(data) != size:
+            raise ValueError(f"incomplete or changed MiniSEED source: {label}")
+        digest = sha256(data).digest()
+        if digest in seen:
+            duplicates += 1
+            continue
+        seen.add(digest)
+        try:
+            traces.append(_read_trace(BytesIO(data)))
+        except ImportError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"invalid MiniSEED source {label}: {exc}") from exc
+    if not traces:
+        raise ValueError(f"no MiniSEED waveforms found in {path}")
+    if duplicates:
+        warnings.warn(f"Skipped {duplicates} byte-identical MiniSEED input(s).", stacklevel=3)
+    return traces
+
+
+def _continuous_traces(traces: list[Trace]) -> Iterator[Trace]:
+    traces.sort(key=lambda trace: trace.stats.starttime.ns)
+    first = traces[0]
+    trace_id = first.id
+    rate = first.stats.sampling_rate
+    tolerance_ns = min(1000, 0.1e9 / rate)
+    start = first.stats.starttime.ns
+    total = first.stats.npts
+    chunks = [first.data]
+    for trace in traces[1:]:
+        if trace.id != trace_id or trace.stats.sampling_rate != rate:
+            raise ValueError("all MiniSEED inputs must have the same trace ID and sample rate")
+        offset_ns = trace.stats.starttime.ns - (start + round(total * 1e9 / rate))
+        if offset_ns < -tolerance_ns:
+            raise ValueError(
+                f"overlapping MiniSEED inputs for {trace_id} at {trace.stats.starttime}"
+            )
+        if offset_ns > tolerance_ns:
+            if len(chunks) > 1:
+                first.data = np.concatenate(chunks)
+            yield first
+            first = trace
+            start = first.stats.starttime.ns
+            total = 0
+            chunks = []
+        chunks.append(trace.data)
+        total += trace.stats.npts
+    if len(chunks) > 1:
+        first.data = np.concatenate(chunks)
+    yield first
+
+
+def read_velocity_segments(
+    path: str | PathLike[str],
+    *,
+    units: VelocityUnits,
+    inventory: Inventory | str | PathLike[str] | None = None,
+    pre_filt: Sequence[float] | None = None,
+) -> tuple[VelocityTrace, ...]:
+    """Read ordered continuous segments from a local file, ZIP or folder.
+
+    Folders use direct .mseed and .zip files. ZIPs use .mseed members at any
+    depth, without extraction. Byte-identical inputs are skipped with a
+    warning. All inputs must share a trace ID and sample rate. Adjacent
+    files join within 1 microsecond (at most one tenth of a sample). Gaps
+    start a new segment and other overlaps raise an error. Counts use the
+    same correction as `read_velocity_mseed`, once per joined segment.
+    """
+    _validate_units(units, inventory, pre_filt)
+    segments = tuple(_continuous_traces(_read_collection(Path(path))))
+    calibration = _load_inventory(inventory) if inventory is not None else None
+    return tuple(_as_velocity(trace, units, calibration, pre_filt) for trace in segments)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0a4 (unreleased)
+
+- Read a single MiniSEED file, ZIP or folder as time-ordered segments.
+  Skip byte-identical duplicates, split gaps and reject overlaps.
+- Apply instrument response removal once per contiguous segment when
+  the input contains counts and the response covers the entire segment.
+
 ## 0.1.0a3 (unreleased)
 
 - Average overlapping periodograms in linear power for the eseis Welch workflow.

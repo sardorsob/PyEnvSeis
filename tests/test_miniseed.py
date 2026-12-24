@@ -2,10 +2,12 @@
 
 import builtins
 from datetime import UTC, datetime
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import numpy as np
 import pytest
 
+from fluvialseis import read_velocity_segments
 from fluvialseis.miniseed import VelocityProvenance, read_velocity_mseed
 
 _SAMPLE_RATE = 100.0
@@ -208,3 +210,179 @@ def test_nonfinite_samples(trace, tmp_path, missing):
     trace.write(str(path), format="MSEED")
     with pytest.raises(ValueError, match="finite samples"):
         read_velocity_mseed(path, units="m/s")
+
+
+def _write_part(trace, path, samples, start_index):
+    part = trace.copy()
+    part.data = samples
+    part.stats.starttime = trace.stats.starttime + start_index / trace.stats.sampling_rate
+    part.write(str(path), format="MSEED")
+    return part
+
+
+def test_single_source_collection(mseed):
+    (segment,) = read_velocity_segments(mseed, units="m/s")
+    single = read_velocity_mseed(mseed, units="m/s")
+    np.testing.assert_array_equal(segment.samples_m_s, single.samples_m_s)
+    assert segment.start_time_utc == single.start_time_utc
+    assert segment.provenance == single.provenance
+
+
+def test_collection_joins_orders_and_splits_one_sample_gap(trace, tmp_path):
+    folder = tmp_path / "waveforms"
+    folder.mkdir()
+    samples = trace.data
+    first = folder / "z-first.mseed"
+    middle = tmp_path / "middle.mseed"
+    last = folder / "a-last.MSEED"
+    _write_part(trace, first, samples[:300], 0)
+    _write_part(trace, middle, samples[300:650], 300)
+    last_part = _write_part(trace, last, samples[651:], 651)
+    (folder / "README.txt").write_text("metadata")
+    (folder / "subfolder").mkdir()
+    (folder / "subfolder" / "unrelated.mseed").write_bytes(b"ignored")
+    with ZipFile(folder / "source.ZIP", "w", compression=ZIP_DEFLATED) as archive:
+        archive.write(middle, "nested/MIDDLE.MSEED")
+        archive.write(first, "nested/repeated.mseed")
+        archive.writestr("__MACOSX/._middle.mseed", b"junk")
+        archive.writestr("nested/notes.txt", b"junk")
+
+    with pytest.warns(UserWarning, match="Skipped 1 byte-identical"):
+        early, late = read_velocity_segments(folder, units="um/s")
+    np.testing.assert_array_equal(early.samples_m_s, samples[:650] * 1e-6)
+    np.testing.assert_array_equal(late.samples_m_s, samples[651:] * 1e-6)
+    assert late.start_time_utc == last_part.stats.starttime.datetime.replace(tzinfo=UTC)
+    assert early.start_time_utc < late.start_time_utc
+    assert sorted(file.name for file in folder.iterdir()) == [
+        "README.txt",
+        "a-last.MSEED",
+        "source.ZIP",
+        "subfolder",
+        "z-first.mseed",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("overlap", "overlapping MiniSEED"),
+        ("same_data_different_bytes", "overlapping MiniSEED"),
+        ("mixed_id", "same trace ID and sample rate"),
+        ("mixed_rate", "same trace ID and sample rate"),
+        ("bad_file", "invalid MiniSEED source"),
+    ],
+)
+def test_collection_rejects_other_overlaps_and_mixed_inputs(
+    mseed, trace, tmp_path, defect, message
+):
+    second = trace.copy()
+    if defect == "overlap":
+        second.stats.starttime = trace.stats.endtime
+    elif defect != "same_data_different_bytes":
+        second.stats.starttime = trace.stats.endtime + trace.stats.delta
+    if defect == "mixed_id":
+        second.stats.station = "5678"
+    elif defect == "mixed_rate":
+        second.stats.sampling_rate *= 2
+    path = tmp_path / "second.mseed"
+    if defect == "bad_file":
+        path.write_bytes(b"not MiniSEED")
+    else:
+        second.write(str(path), format="MSEED", reclen=512)
+    assert path.read_bytes() != mseed.read_bytes()
+    with pytest.raises(ValueError, match=message):
+        read_velocity_segments(tmp_path, units="m/s")
+
+
+def test_collection_corrects_counts_after_join(trace, inventory, tmp_path):
+    data = np.rint(2e-4 * _GAIN * np.sin(2 * np.pi * 5 * np.arange(8_000) / _SAMPLE_RATE))
+    data = data.astype(np.int32)
+    whole = tmp_path / "whole.mseed"
+    _write_part(trace, whole, data, 0)
+    left = tmp_path / "left.mseed"
+    right = tmp_path / "right.mseed"
+    _write_part(trace, left, data[:4_000], 0)
+    _write_part(trace, right, data[4_000:], 4_000)
+    zipped = tmp_path / "waveforms.zip"
+    with ZipFile(zipped, "w") as archive:
+        archive.write(right, "latter/second.mseed")
+        archive.write(left, "earlier/first.mseed")
+    options = {"units": "counts", "inventory": inventory, "pre_filt": _PRE_FILT}
+    expected = read_velocity_mseed(whole, **options)
+    (actual,) = read_velocity_segments(zipped, **options)
+    np.testing.assert_array_equal(actual.samples_m_s, expected.samples_m_s)
+
+    # Each file fits one response epoch, but the joined segment spans both.
+    channel = inventory[0][0][0]
+    later = channel.copy()
+    later.start_date = trace.stats.starttime + 40
+    channel.end_date = later.start_date - 0.01
+    inventory[0][0].channels.append(later)
+    with pytest.raises(ValueError, match="one unambiguous matching response epoch"):
+        read_velocity_segments(zipped, **options)
+
+
+def test_collection_checks_timing_against_segment_anchor(trace, tmp_path):
+    samples = trace.data[:100]
+    for number in range(3):
+        part = trace.copy()
+        part.data = samples
+        part.stats.starttime += number + number * 1e-6
+        part.write(str(tmp_path / f"{number}.mseed"), format="MSEED")
+    assert [len(trace.samples_m_s) for trace in read_velocity_segments(tmp_path, units="m/s")] == [
+        200,
+        100,
+    ]
+
+
+def test_collection_rejects_empty_sources_and_local_symlinks(tmp_path):
+    with pytest.raises(ValueError, match="no MiniSEED waveforms"):
+        read_velocity_segments(tmp_path, units="m/s")
+    empty_zip = tmp_path / "empty.zip"
+    with ZipFile(empty_zip, "w") as archive:
+        archive.writestr("README.txt", b"metadata")
+    with pytest.raises(ValueError, match="no MiniSEED waveforms"):
+        read_velocity_segments(empty_zip, units="m/s")
+    link = tmp_path / "link.mseed"
+    try:
+        link.symlink_to(empty_zip)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(ValueError, match="regular file"):
+        read_velocity_segments(tmp_path, units="m/s")
+
+
+@pytest.mark.parametrize("unsafe", ["../outside.mseed", "/outside.mseed", "link.mseed"])
+def test_collection_rejects_unsafe_zip_members(mseed, tmp_path, unsafe):
+    zipped = tmp_path / "waveforms.zip"
+    with ZipFile(zipped, "w") as archive:
+        archive.write(mseed, "normal.mseed")
+        bad = ZipInfo(unsafe)
+        if unsafe == "link.mseed":
+            bad.create_system = 3
+            bad.external_attr = 0o120777 << 16
+        archive.writestr(bad, mseed.read_bytes())
+    with pytest.raises(ValueError, match="unsafe MiniSEED ZIP member"):
+        read_velocity_segments(zipped, units="m/s")
+
+
+def test_collection_checks_uncompressed_zip_size(mseed, tmp_path, monkeypatch):
+    from fluvialseis import miniseed
+
+    zipped = tmp_path / "waveforms.zip"
+    with ZipFile(zipped, "w", compression=ZIP_DEFLATED) as archive:
+        archive.write(mseed, "waveform.mseed")
+    monkeypatch.setattr(miniseed, "_MAX_WAVEFORM_BYTES", mseed.stat().st_size - 1)
+    with pytest.raises(ValueError, match="waveform size limits"):
+        read_velocity_segments(zipped, units="m/s")
+
+
+def test_collection_checks_zip_metadata_size(tmp_path, monkeypatch):
+    from fluvialseis import miniseed
+
+    zipped = tmp_path / "waveforms.zip"
+    with ZipFile(zipped, "w") as archive:
+        archive.writestr("long-filename-" * 10 + ".txt", b"metadata")
+    monkeypatch.setattr(miniseed, "_MAX_ZIP_METADATA_BYTES", 100)
+    with pytest.raises(ValueError, match="ZIP metadata exceeds the size limit"):
+        read_velocity_segments(zipped, units="m/s")

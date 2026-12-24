@@ -5,9 +5,9 @@ by rivers. It computes velocity power spectral densities (PSDs), models
 turbulence and bedload spectra, and finds the best match in an ordered
 catalogue of flow depths and bedload fluxes.
 
-Version 0.1.0a3 is a research preview for CPython 3.12–3.14. The package
+Version 0.1.0a4 is a research preview for CPython 3.12–3.14. The package
 distribution and Python import are named `fluvialseis`. Use calibrated
-velocity arrays or read a single continuous MiniSEED trace with the optional
+velocity arrays or read MiniSEED files, folders and ZIPs with the optional
 [ObsPy reader](GUIDE.md#read-a-miniseed-recording).
 
 See the [user guide](GUIDE.md) for a full inversion example, the R function
@@ -22,7 +22,7 @@ python -m pip install .
 ```
 
 For MiniSEED support, run `python -m pip install ".[miniseed]"`.
-You can also install the built `fluvialseis-0.1.0a3-py3-none-any.whl` directly
+You can also install the built `fluvialseis-0.1.0a4-py3-none-any.whl` directly
 with pip. The runtime requires NumPy and SciPy and runs entirely in Python
 without an R installation or an internet connection once installed.
 

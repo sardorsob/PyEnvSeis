@@ -9,7 +9,7 @@ from .eseis_spectra import (
     eseis_spectrum,
 )
 from .inversion import FitResult, fit_catalogue, fit_eseis_catalogue
-from .miniseed import VelocityProvenance, VelocityTrace, read_velocity_mseed
+from .miniseed import VelocityProvenance, VelocityTrace, read_velocity_mseed, read_velocity_segments
 from .models import (
     ModelCandidate,
     ModelCatalogue,
@@ -41,6 +41,7 @@ __all__ = [
     "model_turbulence",
     "periodogram",
     "read_velocity_mseed",
+    "read_velocity_segments",
     "regrid_spectrogram",
     "sample_candidates",
     "windowed_psd",
