@@ -1,168 +1,77 @@
-# PyEnvSeis
+# PyEnvSeis — Fluvial seismology in Python
 
-PyEnvSeis is a native Python library for analyzing ground vibrations generated
-by rivers. It computes velocity power spectral densities (PSDs), models
-turbulence and bedload spectra, and finds the best match in an ordered
-catalogue of flow depths and bedload fluxes.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-dark.png">
+  <img src="docs/assets/readme-light.png" width="1440" alt="PyEnvSeis. A synthetic ground velocity spectrum peaks at 32 Hz.">
+</picture>
 
-Version 0.1.0a5 is a research preview for CPython 3.12–3.14. The package
-distribution and Python import are named `fluvialseis`. Use calibrated
-velocity arrays or read MiniSEED files, folders and ZIPs with the optional
-[ObsPy reader](GUIDE.md#read-a-miniseed-recording). If the recorder output
-was downsampled with ObsPy’s Fourier Hann window, follow the
-[resampled PSD example](GUIDE.md#estimate-velocity-power-after-resampling).
+Calculate seismic power spectra, model river turbulence and bedload transport,
+and compare observations with candidate water depths and sediment fluxes.
+PyEnvSeis runs in Python with NumPy and SciPy. The package and import name
+are **`fluvialseis`**.
 
-See the [user guide](GUIDE.md) for a full inversion example, the R function
-mapping, and the numerical comparison results.
+[Install](#install) · [Quick start](#quick-start) · [User guide](GUIDE.md) · [Changes](CHANGELOG.md) · [Cite](#citation-and-license)
 
 ## Install
 
-From a local checkout, run:
+Use CPython 3.12–3.14 in a [virtual environment](GUIDE.md#install).
+Install this research preview from source.
 
 ```sh
+git clone https://github.com/sardorsob/PyEnvSeis.git
+cd PyEnvSeis
 python -m pip install .
 ```
 
-For MiniSEED support, run `python -m pip install ".[miniseed]"`.
-You can also install the built `fluvialseis-0.1.0a5-py3-none-any.whl` directly
-with pip. The runtime requires NumPy and SciPy and runs entirely in Python
-without an R installation or an internet connection once installed.
+For MiniSEED files, folders and ZIP archives, install the optional ObsPy
+reader with `python -m pip install ".[miniseed]"` from the checkout.
 
-## Estimate a velocity spectrum
+## Quick start
+
+Find the strongest frequency in four seconds of synthetic ground velocity.
 
 ```python
 import numpy as np
-
 from fluvialseis import periodogram
 
-sample_rate_hz = 256
-time_s = np.arange(1024) / sample_rate_hz
-velocity_m_s = 2e-6 * np.sin(2 * np.pi * 32 * time_s)
-
-spectrum = periodogram(velocity_m_s, sample_rate_hz=sample_rate_hz, window="boxcar", detrend=False)
-peak_hz = spectrum.frequency_hz[np.argmax(spectrum.power)]
-print(f"Peak: {peak_hz:g} Hz")  # Peak: 32 Hz
-```
-
-Use calibrated ground velocity in m/s when working with real waveforms. The
-periodogram uses SciPy's one-sided density normalization and true FFT frequency
-bins. Output power is linear in (m/s)²/Hz. The defaults use a Hann window and
-remove the mean from each segment. [SciPy periodogram documentation](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.periodogram.html)
-
-## Compare a series of spectra
-
-`windowed_psd` computes a PSD for each complete window, with explicit window
-and step lengths in samples. It returns window starts as sample indices. NaN,
-infinite, and masked samples invalidate any window that contains them. You can
-use `regrid_spectrogram` to interpolate linear power within the observed band.
-
-Pass `fit_catalogue` the observation, a shared frequency axis in Hz, an ordered
-list of candidate IDs, and a matrix of positive linear powers with one row per
-candidate. Both sides must use the same PSD units and normalization. The
-function selects the candidate with the lowest across-frequency RMSE in dB
-and returns that score separately from the per-frequency absolute residuals.
-It also reports the score margin to the runner-up. Invalid or nonpositive
-observed windows have no match. On an exact tie, the first candidate wins.
-
-```python
-import numpy as np
-
-from fluvialseis import fit_catalogue, regrid_spectrogram, windowed_psd
-
-sample_rate_hz = 256
-time_s = np.arange(1024) / sample_rate_hz
-velocity_m_s = 2e-6 * np.sin(2 * np.pi * 32 * time_s)
-observed = windowed_psd(
-    velocity_m_s, sample_rate_hz=sample_rate_hz, window_samples=256, step_samples=128
-)
-observed = regrid_spectrogram(observed, [31, 32, 33])
-reference = np.array([1.0, 4.0, 1.0]) * (1e-12 / 3)
-fit = fit_catalogue(
-    observed,
-    frequency_hz=observed.frequency_hz,
-    candidate_ids=["reference", "double power"],
-    candidate_power=np.vstack([reference, 2 * reference]),
-)
-assert fit.candidate_ids == ("reference",) * 7
-```
-
-A catalogue match describes spectral agreement. Interpreting a match as water
-depth or sediment transport requires a validated forward model, site parameters,
-and independent field measurements.
-
-## Reproduce the eseis fluvial workflow
-
-`eseis_spectrum` and `eseis_spectrogram` reproduce the default periodogram
-convention of `eseis` 0.8.1, including detrending, tapering and padding. In
-that convention, the reported bins are relabeled from zero to Nyquist. Use
-`fft_frequency_hz` when inspecting the actual retained FFT bins. The
-spectrogram omits an exactly terminal window. The [guide](GUIDE.md#compare-short-and-long-windows)
-shows how to average overlapping subwindows and summarize frequency bands.
-The clipping helper interpolates
-in dB with the cubic spline used by the reference workflow. Its end cubics
-also extrapolate, so choose a band within the measured frequency range.
-
-```python
-import numpy as np
-
-from fluvialseis import (
-    ModelCandidate,
-    build_catalogue,
-    clip_eseis_spectrogram,
-    eseis_spectrogram,
-    fit_eseis_catalogue,
-)
-
 fs = 256
-t = np.arange(1024) / fs
-signal = 1e-6 * (
-    np.sin(2 * np.pi * 32 * t)
-    + 0.7 * np.cos(2 * np.pi * (12 * t + 2 * t**2))
-    + 0.35 * np.sin(2 * np.pi * 87.3 * t)
-    + 0.2 * np.cos(2 * np.pi * (65 * t - 5 * t**2))
-)
-raw = eseis_spectrogram(signal, sample_rate_hz=fs, window_seconds=1, overlap=0)
-observed = clip_eseis_spectrogram(raw, frequency_range_hz=(5, 120), resolution=100)
+t = np.arange(4 * fs) / fs
+velocity = 2e-6 * np.sin(2 * np.pi * 32 * t)
+psd = periodogram(velocity, sample_rate_hz=fs, window="boxcar", detrend=False)
 
-catalogue = build_catalogue(
-    observed.frequency_hz,
-    candidates=[ModelCandidate("shallow", 0.2, 0), ModelCandidate("deeper", 1.2, 2.5 / 2650)],
-    d_s=0.07,
-    s_s=0.5,
-    r_s=2650,
-    w_w=11,
-    a_w=0.1,
-    r_0=14,
-    f_0=1,
-    q_0=20,
-    v_0=1200,
-    p_0=0.48,
-    n_0_a=0.8,
-    n_0_b=1.0,
-)
-fit = fit_eseis_catalogue(
-    observed.power_db,
-    candidate_ids=catalogue.candidate_ids,
-    candidate_power_db=catalogue.combined_db,
-)
-print(fit.candidate_ids)
+peak = psd.frequency_hz[np.argmax(psd.power)]
+print(f"Peak: {peak:g} Hz")
 ```
 
-Each candidate specifies a water depth in metres and a bedload volume flux
-per unit width in m²/s. `d_s` is median grain diameter in metres, `s_s` is
-the dimensionless spread in natural-log diameter, and `a_w` is slope angle in
-radians. The catalogue computes separate linear powers and adds them before
-converting to dB. The fitter accepts arrays with the same frequency columns
-in the same order and reports the winning ID, dB RMSE, absolute bin residuals,
-and runner-up score margin.
+Expect **`Peak: 32 Hz`**. The banner uses a more complex
+[synthetic signal](GUIDE.md#compute-and-clip-the-observed-spectrogram)
+with the same dominant frequency.
 
-The comparison against the R source covers finite inputs, the default
-periodogram, spline clipping, the parametric grain-size model, and deterministic
-candidate rows. Missing or nonfinite spectral windows are skipped in Python.
-The default R periodogram's normalization differs from the conventional
-velocity PSD above. Replaying the R comparison does not establish physical
-comparability with the modeled powers, and the synthetic example has no
-known true depth or flux. [eseis source and manual](https://cran.r-project.org/package=eseis)
+## Choose a workflow
+
+| Task | Start here |
+| --- | --- |
+| Read a recording and check its units | [MiniSEED and instrument response](GUIDE.md#read-a-miniseed-recording) |
+| Compare calibrated velocity spectra across time | [Windowing, gaps and matching](GUIDE.md#compare-a-series-of-spectra) |
+| Average overlapping spectra | [Welch subwindows and band summaries](GUIDE.md#compare-short-and-long-windows) |
+| Model river noise and fit depth and flux | [Worked fluvial inversion](GUIDE.md#run-a-fluvial-inversion) |
+| Check competing solutions and grid limits | [RMSE surfaces and boundary flags](GUIDE.md#inspect-a-window-and-its-search-limits) |
+
+For a visual experiment, open [docs/index.html](docs/index.html) in a browser
+from your checkout. Change the synthetic river conditions and see when a wider
+grid improves the fit. [Reproduce the numbers in Python](docs/example.py).
+
+## What matches R?
+
+PyEnvSeis reproduces [selected calculations from R eseis 0.8.1](GUIDE.md#what-matches-r)
+without requiring R. The historical spectrum convention differs from the
+one-sided velocity power spectral density in the quick start. Check
+[units and normalization](GUIDE.md#choose-the-spectrum-convention) before
+comparing spectra.
+
+A winning model is the closest match among the candidates you supplied.
+Interpreting it as a field measurement requires calibration, site-specific
+parameters and independent observations. See the [reference tests and limits](GUIDE.md#tests-and-reference-results).
 
 ## Development
 

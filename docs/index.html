@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PyEnvSeis | Fluvial seismology in Python</title>
+  <meta name="description" content="Explore how river turbulence and bedload shape seismic spectra. Use PyEnvSeis to compare synthetic river depths, inspect RMSE and test the limits of a model grid.">
+  <link rel="canonical" href="https://sardorsob.github.io/PyEnvSeis/">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="alternate icon" href="favicon.ico">
+  <meta property="og:title" content="PyEnvSeis | Fluvial seismology in Python">
+  <meta property="og:description" content="Synthetic seismic spectra and grid inversion for river turbulence and bedload.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://sardorsob.github.io/PyEnvSeis/">
+  <meta property="og:image" content="https://sardorsob.github.io/PyEnvSeis/assets/github-social.png">
+  <meta property="og:image:alt" content="PyEnvSeis Delta symbol with a river branching around a seismic peak.">
+  <link rel="stylesheet" href="assets/guide.css">
+  <script defer src="assets/experiment.js"></script>
+  <script defer src="assets/guide.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <a href="#signal"><img src="assets/wordmark-dark.svg" alt="PyEnvSeis" width="168" height="33"></a>
+  <h1>Fluvial seismology in Python</h1>
+  <a href="https://github.com/sardorsob/PyEnvSeis/blob/main/GUIDE.md">Docs</a>
+  <a href="https://github.com/sardorsob/PyEnvSeis">GitHub ↗</a>
+</header>
+<div class="layout">
+  <aside>
+    <nav aria-label="Sections">
+      <a href="#signal">Spectra</a>
+      <a href="#inversion">Inversion</a>
+      <a href="#python">Python</a>
+      <a href="#references">References</a>
+    </nav>
+    <img src="assets/valley.svg" alt="" width="200" height="110">
+  </aside>
+  <main id="main" tabindex="-1">
+    <noscript>Interactive figures require JavaScript. <a href="example.py">Python source</a></noscript>
+    <section tabindex="-1" id="signal">
+      <h2>River noise spectra</h2>
+      <p>PyEnvSeis models ground motion from turbulent flow and sediment moving along the riverbed.</p>
+      <figure>
+        <div class="strip">SYNTHETIC VELOCITY PSD <span>5–120 Hz</span></div>
+        <div class="series" role="group" aria-label="Visible spectra">
+          <button aria-pressed="true" data-curve="water">Turbulence</button>
+          <button aria-pressed="true" data-curve="bed">Bedload</button>
+          <button aria-pressed="true" data-curve="total">Combined</button>
+        </div>
+        <div id="plot"></div>
+        <figcaption>Depth <b>0.8 m</b> &nbsp; Bedload flux <b>2.5 kg/(m·s)</b></figcaption>
+      </figure>
+      <p>Bedload dominates above roughly 43 Hz in this model. PyEnvSeis adds the two powers before converting to decibels.</p>
+    </section>
+
+    <section tabindex="-1" id="inversion">
+      <h2>Grid inversion</h2>
+      <p>Each cell compares a model spectrum with a synthetic target at 100 frequencies. The outline marks the lowest root mean square error (RMSE).</p>
+      <div class="tabs" role="group" aria-label="Synthetic target">
+        <button data-case="0" aria-pressed="false">A · Zero flux</button>
+        <button data-case="1" aria-pressed="false">B · On grid</button>
+        <button data-case="2" aria-pressed="true">C · Between</button>
+        <button data-case="3" aria-pressed="false">D · Outside</button>
+      </div>
+      <figure>
+        <div class="strip">RMSE (dB) <label><input id="wide" type="checkbox"> Wider grid</label></div>
+        <div class="experiment">
+          <div id="grid"></div>
+          <div aria-live="polite" aria-atomic="true">
+            <div id="result"></div>
+            <p id="explain"></p>
+          </div>
+        </div>
+      </figure>
+      <p>Cases B and C select the same pair with different errors. Field estimates need independent depth and sediment measurements.</p>
+    </section>
+
+    <section tabindex="-1" id="python">
+      <h2>Python example</h2>
+      <p>Start in a CPython 3.12–3.14 virtual environment.</p>
+      <figure>
+        <div class="strip">SHELL <button id="copy">Copy commands</button></div>
+<pre><code id="commands">git clone https://github.com/sardorsob/PyEnvSeis.git
+cd PyEnvSeis
+python -m pip install .
+python docs/example.py</code></pre>
+      </figure>
+      <p>The script writes the model results to <code>docs/assets/experiment.js</code>. Open <code>docs/index.html</code> locally to see the results.</p>
+      <p><a href="example.py" download>Download example.py</a> · <a href="https://github.com/sardorsob/PyEnvSeis/blob/main/GUIDE.md#run-a-fluvial-inversion">Inversion guide</a></p>
+    </section>
+
+    <section tabindex="-1" id="references">
+      <h2>References</h2>
+      <dl>
+        <dt>Turbulent flow</dt><dd><a href="https://doi.org/10.1002/2014JF003201">Gimbert et al. (2014)</a></dd>
+        <dt>Bedload transport</dt><dd><a href="https://doi.org/10.1029/2011GL050255">Tsai et al. (2012)</a></dd>
+        <dt>Fluvial inversion</dt><dd><a href="https://doi.org/10.1029/2019WR026072">Dietze et al. (2019)</a></dd>
+        <dt>R reference</dt><dd><a href="https://cran.r-project.org/package=eseis">eseis</a> · <a href="https://github.com/sardorsob/PyEnvSeis/blob/main/GUIDE.md#what-matches-r">0.8.1 comparison</a></dd>
+      </dl>
+      <p>For field recordings, check instrument response, physical units and <a href="https://github.com/sardorsob/PyEnvSeis/blob/main/GUIDE.md#choose-the-spectrum-convention">spectral conventions</a> before fitting.</p>
+    </section>
+  </main>
+</div>
+<footer>
+  <span>fluvialseis · research preview</span>
+  <a href="https://github.com/sardorsob/PyEnvSeis/blob/main/CITATION.cff">Cite</a>
+  <a href="https://github.com/sardorsob/PyEnvSeis/blob/main/LICENSE">MIT</a>
+</footer>
+</body>
+</html>

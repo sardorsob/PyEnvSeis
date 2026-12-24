@@ -1,5 +1,6 @@
 """Native Python spectral tools for fluvial seismology."""
 
+from .diagnostics import BoundaryDiagnostics, RMSESurface, boundary_diagnostics, rmse_surface
 from .eseis_spectra import (
     EseisSpectrogram,
     EseisSpectrum,
@@ -8,7 +9,7 @@ from .eseis_spectra import (
     eseis_spectrogram,
     eseis_spectrum,
 )
-from .inversion import FitResult, fit_catalogue, fit_eseis_catalogue
+from .inversion import EseisFitResult, FitResult, fit_catalogue, fit_eseis, fit_eseis_catalogue
 from .miniseed import (
     ResampledVelocityPSD,
     VelocityProvenance,
@@ -21,6 +22,7 @@ from .models import (
     ModelCandidate,
     ModelCatalogue,
     build_catalogue,
+    candidate_grid,
     model_bedload,
     model_turbulence,
     sample_candidates,
@@ -28,22 +30,28 @@ from .models import (
 from .spectra import Spectrogram, Spectrum, periodogram, regrid_spectrogram, windowed_psd
 
 __all__ = [
+    "BoundaryDiagnostics",
+    "EseisFitResult",
     "EseisSpectrogram",
     "EseisSpectrum",
     "FitResult",
     "ModelCandidate",
     "ModelCatalogue",
+    "RMSESurface",
     "ResampledVelocityPSD",
     "Spectrogram",
     "Spectrum",
     "VelocityProvenance",
     "VelocityTrace",
     "band_mean_db",
+    "boundary_diagnostics",
     "build_catalogue",
+    "candidate_grid",
     "clip_eseis_spectrogram",
     "eseis_spectrogram",
     "eseis_spectrum",
     "fit_catalogue",
+    "fit_eseis",
     "fit_eseis_catalogue",
     "model_bedload",
     "model_turbulence",
@@ -52,6 +60,7 @@ __all__ = [
     "read_velocity_mseed",
     "read_velocity_segments",
     "regrid_spectrogram",
+    "rmse_surface",
     "sample_candidates",
     "windowed_psd",
 ]

@@ -215,3 +215,98 @@ def test_catalogue_requires_nonempty_distinct_ids(ids):
     candidates = [ModelCandidate(name, h_w=0.5, q_s=0.001) for name in ids]
     with pytest.raises(ValueError, match="candidate"):
         build_catalogue(FREQUENCY, **REACH, candidates=candidates, n_0_a=0.8, n_0_b=1.0)
+
+
+def test_grid_preserves_axis_order_and_matches_explicit_rows():
+    from fluvialseis import EseisSpectrogram, candidate_grid, fit_eseis
+
+    depths = np.array([1.2, 0.2])
+    depths.flags.writeable = False
+    rows = candidate_grid(h_w=depths, q_s=[0.002, 0, 0.0001])
+    expected = (
+        ModelCandidate("grid-1", 1.2, 0.002),
+        ModelCandidate("grid-2", 1.2, 0),
+        ModelCandidate("grid-3", 1.2, 0.0001),
+        ModelCandidate("grid-4", 0.2, 0.002),
+        ModelCandidate("grid-5", 0.2, 0),
+        ModelCandidate("grid-6", 0.2, 0.0001),
+    )
+    assert rows == expected == candidate_grid(h_w=(1.2, 0.2), q_s=np.array([0.002, 0, 0.0001]))
+    site = dict(REACH, n_0_a=0.8, n_0_b=1.0, e_0=0.17)
+    cat = build_catalogue(FREQUENCY, candidates=rows, **site)
+    manual = build_catalogue(FREQUENCY, candidates=expected, **site)
+    np.testing.assert_array_equal(cat.combined_db, manual.combined_db)
+    np.testing.assert_array_equal(cat.bedload_power[[1, 4]], 0)
+    np.testing.assert_array_equal(cat.combined_power[[1, 4]], cat.turbulence_power[[1, 4]])
+    obs = EseisSpectrogram(
+        FREQUENCY, np.arange(6), np.arange(6.0), manual.combined_db, np.ones(6, bool)
+    )
+    result = fit_eseis(obs, cat)
+    assert result.selected_candidates == expected
+    np.testing.assert_array_equal(result.fit.rmse_db, 0)
+
+
+@pytest.mark.parametrize("depths,fluxes", [([0.5], [0]), ([0.2, 0.8], [0]), ([0.5], [0, 0.001])])
+def test_grid_singleton_axes(depths, fluxes):
+    rows = models.candidate_grid(h_w=depths, q_s=fluxes)
+    assert [(r.h_w, r.q_s) for r in rows] == [(h, q) for h in depths for q in fluxes]
+
+
+@pytest.mark.parametrize("axis", ["h_w", "q_s"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [],
+        {1, 2},
+        "12",
+        b"12",
+        0.5,
+        np.array(0.5),
+        np.ones((1, 2)),
+        [[1], [2]],
+        [10**400],
+        [1, True],
+        [np.bool_(False)],
+        [1j],
+        [np.nan],
+        [np.inf],
+        [-1],
+        [1, 1.0],
+        np.ma.array([1.0, 2.0], mask=[False, True]),
+    ],
+)
+def test_grid_rejects_invalid_axes(axis, bad):
+    values = {"h_w": [0.5], "q_s": [0]}
+    values[axis] = bad
+    with pytest.raises(ValueError, match=axis):
+        models.candidate_grid(**values)
+
+
+def test_grid_defers_site_specific_roughness_limit_to_catalogue():
+    with pytest.raises(ValueError, match="h_w"):
+        models.candidate_grid(h_w=[0], q_s=[0])
+    rows = models.candidate_grid(h_w=[0.2, 0.015], q_s=[0])
+    with pytest.raises(ValueError, match="grid-2.*roughness"):
+        build_catalogue(FREQUENCY, candidates=rows, **dict(REACH, d_s=0.01), n_0_a=0.8, n_0_b=1)
+
+
+def test_grid_inversion_matches_eseis_081_synthetic_controls():
+    from fluvialseis import EseisSpectrogram, candidate_grid, fit_eseis
+
+    # Same site and frequency labels as the R benchmark. The last two controls
+    # are between grid points and outside the search range, respectively.
+    frequency = np.linspace(5, 120, 100)
+    site = dict(REACH, n_0_a=0.8, n_0_b=1.0, e_0=0.17)
+    rows = candidate_grid(h_w=[1.2, 0.8, 0.5, 0.2], q_s=np.array([0, 0.5, 2.5, 5]) / 2650)
+    catalogue = build_catalogue(frequency, candidates=rows, **site)
+    controls = [
+        ModelCandidate("zero", 0.5, 0),
+        ModelCandidate("interior", 0.8, 2.5 / 2650),
+        ModelCandidate("between", 0.65, 1.25 / 2650),
+        ModelCandidate("outside", 1.7, 7 / 2650),
+    ]
+    db = build_catalogue(frequency, candidates=controls, **site).combined_db
+    observed = EseisSpectrogram(frequency, np.arange(4), np.arange(4.0), db, np.ones(4, bool))
+    fit = fit_eseis(observed, catalogue).fit
+    assert fit.candidate_ids == ("grid-9", "grid-7", "grid-7", "grid-4")
+    np.testing.assert_allclose(fit.rmse_db, [0, 0, 2.72031642, 3.46464733], rtol=0, atol=0.0010001)

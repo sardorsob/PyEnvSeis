@@ -7,6 +7,7 @@ grain-size workflow of eseis 0.8.1. Frequencies are always explicit in Python.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import product
 from numbers import Integral, Real
 
 import numpy as np
@@ -95,6 +96,50 @@ def sample_candidates(
     return tuple(
         ModelCandidate(f"candidate-{index}", float(depth), float(flux))
         for index, (depth, flux) in enumerate(zip(depths, fluxes, strict=True), start=1)
+    )
+
+
+def _candidate_axis(name: str, values: Sequence[float] | NDArray) -> tuple[float, ...]:
+    if (
+        not isinstance(values, (Sequence, np.ndarray))
+        or isinstance(values, (str, bytes, bytearray))
+        or (isinstance(values, np.ndarray) and values.ndim != 1)
+        or not len(values)
+    ):
+        raise ValueError(f"{name} must be a nonempty one-dimensional ordered sequence")
+    axis = []
+    for value in values:
+        try:
+            _finite_real(name, value)
+            number = float(value)
+        except (OverflowError, TypeError) as error:
+            raise ValueError(f"{name} must contain finite real values") from error
+        if not np.isfinite(number) or (number == 0 and value != 0):
+            raise ValueError(f"{name} value is outside the supported float range")
+        axis.append(number)
+    if len(set(axis)) != len(axis):
+        raise ValueError(f"{name} values must be unique")
+    return tuple(axis)
+
+
+def candidate_grid(
+    *, h_w: Sequence[float] | NDArray, q_s: Sequence[float] | NDArray
+) -> tuple[ModelCandidate, ...]:
+    """Pair each depth (m) with every volumetric flux per unit width (m²/s).
+
+    Supply distinct values on each axis. Order is preserved, with flux varying
+    fastest. IDs are one-based positions in this grid. Include zero explicitly
+    for no transport. Site-dependent depth limits are checked by build_catalogue.
+    """
+    depths = _candidate_axis("h_w", h_w)
+    fluxes = _candidate_axis("q_s", q_s)
+    if min(depths) <= 0:
+        raise ValueError("h_w values must be strictly positive")
+    if min(fluxes) < 0:
+        raise ValueError("q_s values must be nonnegative")
+    return tuple(
+        ModelCandidate(f"grid-{index}", depth, flux)
+        for index, (depth, flux) in enumerate(product(depths, fluxes), start=1)
     )
 
 

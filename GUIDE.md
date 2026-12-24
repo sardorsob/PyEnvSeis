@@ -152,6 +152,47 @@ exposes both `frequency_hz` for those labels and `fft_frequency_hz` for the
 transform bins. Keep observations and model inputs in an explicitly defined
 common convention when interpreting a fit.
 
+## Compare a series of spectra
+
+`windowed_psd` computes a PSD for each complete window, with explicit window
+and step lengths in samples. It returns window starts as sample indices. NaN,
+infinite, and masked samples invalidate any window that contains them. You can
+use `regrid_spectrogram` to interpolate linear power within the observed band.
+
+Pass `fit_catalogue` the observation, a shared frequency axis in Hz, an ordered
+list of candidate IDs, and a matrix of positive linear powers with one row per
+candidate. Both sides must use the same PSD units and normalization. The
+function selects the candidate with the lowest across-frequency RMSE in dB
+and returns that score separately from the per-frequency absolute residuals.
+It also reports the score margin to the runner-up. Invalid or nonpositive
+observed windows have no match. On an exact tie, the first candidate wins.
+
+```python
+import numpy as np
+
+from fluvialseis import fit_catalogue, regrid_spectrogram, windowed_psd
+
+sample_rate_hz = 256
+time_s = np.arange(1024) / sample_rate_hz
+velocity_m_s = 2e-6 * np.sin(2 * np.pi * 32 * time_s)
+observed = windowed_psd(
+    velocity_m_s, sample_rate_hz=sample_rate_hz, window_samples=256, step_samples=128
+)
+observed = regrid_spectrogram(observed, [31, 32, 33])
+reference = np.array([1.0, 4.0, 1.0]) * (1e-12 / 3)
+fit = fit_catalogue(
+    observed,
+    frequency_hz=observed.frequency_hz,
+    candidate_ids=["reference", "double power"],
+    candidate_power=np.vstack([reference, 2 * reference]),
+)
+assert fit.candidate_ids == ("reference",) * 7
+```
+
+A catalogue match describes spectral agreement. Interpreting a match as water
+depth or sediment transport requires a validated forward model, site parameters,
+and independent field measurements.
+
 ## Compare short and long windows
 
 For a continuous velocity trace longer than 600 seconds with coverage
@@ -194,6 +235,41 @@ divides a mass flux per unit width by sediment density to obtain m²/s.
 Save the ordered rows for comparisons across languages. R and NumPy draw
 different sequences even with the same seed.
 
+### Choose an ordered candidate grid
+
+Use `candidate_grid` to compare the same flux values at each water depth.
+Unlike random sampling over a range, a grid includes every value you supply.
+This example converts mass flux per unit width in kg/(m·s) to volumetric
+flux per unit width in m²/s using a sediment density of 2,650 kg/m³.
+
+```python
+import numpy as np
+from fluvialseis import candidate_grid
+
+mass_flux = np.array([0, 0.5, 2.5, 5])
+rows = candidate_grid(h_w=[1.2, 0.8, 0.5, 0.2], q_s=mass_flux / 2650)
+assert len(rows) == 16
+assert rows[8].candidate_id == "grid-9"
+assert (rows[8].h_w, rows[8].q_s) == (0.5, 0.0)
+```
+
+Pass `candidates=rows` to `build_catalogue` in place of the five fixed
+candidates below. The example assertions below refer to the five-row case.
+Flux varies fastest. Each axis keeps its supplied order, including descending
+or uneven spacing. The first row wins an exact tie. IDs mark positions, so
+save the ordered axes and units with your results.
+
+Supply a nonempty sequence of distinct finite values for each axis. Depths
+must be positive and fluxes nonnegative. A one-value axis fixes that parameter.
+The turbulence model in `build_catalogue` also requires `h_w > 1.5 * d_s`.
+Choose limits using site evidence. The grid grows as the product of the two
+axis lengths and finer spacing alone cannot establish measurement precision.
+
+[Dietze et al. (2019)](https://doi.org/10.1029/2019WR026072) included a separate
+zero-transport sample alongside random draws. The [authors’ supplementary
+code](https://osf.io/5uzpw/) shows the two groups. This grid is a Python
+extension. Include zero explicitly to evaluate that case at every depth.
+
 ## Run a fluvial inversion
 
 The example uses 1,024 synthetic samples and five fixed candidates. Paste each
@@ -231,15 +307,7 @@ contain nonfinite samples as invalid.
 ```python
 from fluvialseis import ModelCandidate, build_catalogue
 
-catalogue = build_catalogue(
-    observed.frequency_hz,
-    candidates=[
-        ModelCandidate("A", 0.2, 0),
-        ModelCandidate("B", 0.2, 2.5 / 2650),
-        ModelCandidate("C", 1.2, 0),
-        ModelCandidate("D", 1.2, 2.5 / 2650),
-        ModelCandidate("E", 1.2, 5 / 2650),
-    ],
+site = dict(
     d_s=0.07,
     s_s=0.5,
     r_s=2650,
@@ -253,6 +321,17 @@ catalogue = build_catalogue(
     n_0_a=0.8,
     n_0_b=1.0,
     e_0=0.17,
+)
+catalogue = build_catalogue(
+    observed.frequency_hz,
+    candidates=[
+        ModelCandidate("A", 0.2, 0),
+        ModelCandidate("B", 0.2, 2.5 / 2650),
+        ModelCandidate("C", 1.2, 0),
+        ModelCandidate("D", 1.2, 2.5 / 2650),
+        ModelCandidate("E", 1.2, 5 / 2650),
+    ],
+    **site,
 )
 assert catalogue.combined_db.shape == (5, 100)
 ```
@@ -278,30 +357,77 @@ to dB. [Gimbert et al., turbulence](https://doi.org/10.1002/2014JF003201) ·
 ### Match the windows
 
 ```python
-from fluvialseis import fit_eseis_catalogue
+from fluvialseis import fit_eseis
 
-np.testing.assert_array_equal(observed.frequency_hz, catalogue.frequency_hz)
-fit = fit_eseis_catalogue(
-    observed.power_db,
-    candidate_ids=catalogue.candidate_ids,
-    candidate_power_db=catalogue.combined_db,
-)
-assert fit.candidate_ids == ("A", "A", "A")
-print(np.round(fit.rmse_db, 2))  # [17.8  19.84 21.52]
+result = fit_eseis(observed, catalogue)
+assert result.fit.candidate_ids == ("A", "A", "A")
+print(np.round(result.fit.rmse_db, 2))  # [17.8  19.84 21.52]
+for time, candidate in zip(result.time_seconds, result.selected_candidates, strict=True):
+    if candidate is not None:
+        print(time, candidate.h_w, candidate.q_s)  # seconds, m, m²/s
 ```
 
-The matcher minimizes unweighted RMSE in dB. `rmse_db` is one score per
-window, `residual_db` is the absolute difference at each frequency for the
-winning row, and `margin_db` is the score gap to the runner-up. A zero gap
-means an exact tie and the first row wins. Nonfinite observed windows have a
-missing candidate ID. The fitter works on arrays, so equal column counts
-alone cannot establish alignment. Check the actual frequency axes before
-fitting, as in the example.
+Build the catalogue on `observed.frequency_hz`. The labels must match exactly
+in order. `fit_eseis` compares the labelled dB columns without interpolation
+or unit conversion. It preserves `start_samples`, `time_seconds` and
+`frequency_hz`. Windows marked invalid or containing nonfinite power keep
+their place with `None` and NaN diagnostics. A candidate with zero flux is
+a valid match.
+
+Read the diagnostics from `result.fit`. `rmse_db` is the minimum unweighted
+root mean square error in dB per window. `residual_db` gives the absolute
+difference at each frequency for the winning row. `margin_db` gives the score
+gap to the runner-up. A zero gap means an exact tie and the first row wins.
+A single candidate gives an infinite margin. This gap measures score
+separation and cannot establish statistical confidence.
+
+If you already have aligned dB arrays, `fit_eseis_catalogue` remains available.
+Check the frequency labels and apply any validity mask yourself before
+passing arrays.
 
 A winning row describes relative spectral fit within the specified
 catalogue. The example has no ground-truth depth or flux. Physical inference
 requires calibrated velocity, a justified normalization and site parameters,
 and validation against independent observations.
+
+### Inspect a window and its search limits
+
+The five rows above omit one depth–flux pair. Build a complete rectangle to
+compare every combination. This example uses the same site and observations.
+
+```python
+from fluvialseis import boundary_diagnostics, candidate_grid, rmse_surface
+
+rows = candidate_grid(h_w=[1.2, 0.8, 0.5, 0.2], q_s=np.array([0, 0.5, 2.5, 5]) / 2650)
+grid = build_catalogue(observed.frequency_hz, candidates=rows, **site)
+fitted = fit_eseis(observed, grid)
+surface = rmse_surface(observed, grid, window=0)
+assert surface.rmse_db.shape == (4, 4)
+assert surface.selected_candidate == fitted.selected_candidates[0]
+assert surface.rmse_db.min() == fitted.fit.rmse_db[0]
+
+limits = boundary_diagnostics(fitted)
+print(limits.depth_upper, limits.flux_upper, limits.zero_flux)
+```
+
+Window indices start at zero. Read cell `[i, j]` at `depth_m[i]` and
+`flux_m2_s[j]` on the returned surface. `candidate_ids` uses the same layout.
+Axes follow first occurrence in the catalogue. For ties, use
+`selected_candidate` because the first catalogue row can differ from the
+first minimum in the displayed matrix. Invalid windows retain their time and
+sample labels with NaN scores and no winner.
+
+The fitter retains ordered candidate records. You can pass the original
+catalogue as a second argument to check its rows and frequency labels.
+Use `limits.valid` to exclude missing windows. The lower and upper flags
+compare the selected row against numerical extrema. Fixed axes have a single
+value and neither flag. `zero_flux` also applies to fixed zero flux.
+`tied` marks an exact tie and the flags describe only the first winner.
+
+An edge can reflect zero transport or a restricted search. An interior
+winner can still miss a value between grid points. Examine the scores and
+site evidence before adjusting limits. Neither diagnostic assigns confidence
+or changes the fit. Use ordinary fitting for incomplete or duplicated grids.
 
 ## What matches R
 
@@ -311,8 +437,8 @@ and validation against independent observations.
 | `signal_spectrogram` | `eseis_spectrogram` | Serial periodogram and Welch subwindows, overlap, alignment and historical frequency labels on finite traces. Python masks missing-sample windows. |
 | Notebook `aux_clipspectrogram` | `clip_eseis_spectrogram`, `band_mean_db` | FMM interpolation in dB or the inclusive band mean for `res=1`. |
 | `model_turbulence`, `model_bedload` | Same function names | Separate model powers on a common grid with the supported parametric grain-size distribution. |
-| `fmi_parameters`, `fmi_spectra` | `ModelCandidate`, `build_catalogue` | Explicit ordered rows, component mapping and linear power addition before dB. |
-| `fmi_inversion` | `fit_eseis_catalogue` | Unweighted dB scoring and first-row tie rule. R's `rmse` matrix corresponds to Python's per-bin `residual_db`. |
+| `fmi_parameters`, `fmi_spectra` | `sample_candidates`, `ModelCandidate`, `build_catalogue` | Explicit ordered rows, component mapping and linear power addition before dB. |
+| `fmi_inversion` | `fit_eseis` or `fit_eseis_catalogue` | Unweighted dB scoring and first-row tie rule. R's `rmse` matrix corresponds to Python's per-bin `residual_db`. |
 
 The R comparison excludes R's random number generator, autoregressive
 spectra, waveform response removal, empirical grain-size

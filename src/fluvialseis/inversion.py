@@ -1,11 +1,13 @@
 """Compare observations with caller-supplied spectra in the same power convention."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from .eseis_spectra import EseisSpectrogram, _validate_spectrogram_shape
+from .models import ModelCandidate, ModelCatalogue, _positive_frequency_grid
 from .spectra import Spectrogram, _frequency_grid
 
 
@@ -49,6 +51,57 @@ def fit_catalogue(
     return _fit_db(10 * observed_db, 10 * np.log10(catalogue), ids, observed.valid)
 
 
+@dataclass(frozen=True)
+class EseisFitResult:
+    """Window labels, selected model records and diagnostics in observation order."""
+
+    start_samples: NDArray[np.int64]
+    time_seconds: NDArray[np.float64]
+    frequency_hz: NDArray[np.float64]
+    selected_candidates: tuple[ModelCandidate | None, ...]
+    fit: FitResult
+    candidates: tuple[ModelCandidate, ...] = field(default=(), repr=False)
+
+
+def fit_eseis(observed: EseisSpectrogram, catalogue: ModelCatalogue) -> EseisFitResult:
+    """Match labelled eseis dB spectra without regridding or changing power conventions.
+
+    Invalid or nonfinite windows retain their positions with no candidate and
+    NaN diagnostics. The first minimum wins, even for a poor fit. Matching
+    frequency labels alone cannot establish physical calibration.
+    """
+    grid = _validate_eseis(observed, catalogue)
+    power, reference, ids = _eseis_inputs(
+        observed.power_db, catalogue.candidate_ids, catalogue.combined_db
+    )
+    fit = _fit_db(power, reference, ids, observed.valid)
+    by_id = dict(zip(ids, catalogue.candidates, strict=True))
+    return EseisFitResult(
+        observed.start_samples.copy(),
+        observed.time_seconds.copy(),
+        grid.copy(),
+        tuple(by_id[key] if key is not None else None for key in fit.candidate_ids),
+        fit,
+        tuple(catalogue.candidates),
+    )
+
+
+def _validate_eseis(observed: EseisSpectrogram, catalogue: ModelCatalogue) -> NDArray[np.float64]:
+    if not isinstance(observed, EseisSpectrogram):
+        raise TypeError("observed must be an EseisSpectrogram")
+    if not isinstance(catalogue, ModelCatalogue):
+        raise TypeError("catalogue must be a ModelCatalogue")
+    grid = _positive_frequency_grid(observed.frequency_hz)
+    if not np.array_equal(grid, _positive_frequency_grid(catalogue.frequency_hz)):
+        raise ValueError("observed and catalogue frequency_hz must match exactly in order")
+    _validate_spectrogram_shape(observed, grid.size)
+    if observed.valid.dtype != np.bool_ or np.ma.is_masked(observed.valid):
+        raise ValueError("observed.valid must be an unmasked boolean array")
+    if any(not isinstance(row, ModelCandidate) for row in catalogue.candidates):
+        raise ValueError("catalogue candidates must be ModelCandidate records")
+    return grid
+
+
 def fit_eseis_catalogue(
     observed_power_db: ArrayLike,
     *,
@@ -62,6 +115,13 @@ def fit_eseis_catalogue(
     The first candidate wins an exact tie. Windows with nonfinite values are
     skipped. Bin residuals are absolute differences in dB.
     """
+    observed, catalogue, ids = _eseis_inputs(observed_power_db, candidate_ids, candidate_power_db)
+    return _fit_db(observed, catalogue, ids, np.ones(observed.shape[0], dtype=bool))
+
+
+def _eseis_inputs(
+    observed_power_db: ArrayLike, candidate_ids: Sequence[str], candidate_power_db: ArrayLike
+) -> tuple[NDArray[np.float64], NDArray[np.float64], tuple[str, ...]]:
     if np.iscomplexobj(observed_power_db):
         raise ValueError("observed_power_db must be real")
     observed = np.ma.asarray(observed_power_db, dtype=np.float64).filled(np.nan)
@@ -70,7 +130,7 @@ def fit_eseis_catalogue(
     ids, catalogue = _catalogue(candidate_ids, candidate_power_db, observed.shape[1])
     if not np.isfinite(catalogue).all():
         raise ValueError("candidate_power_db must be finite")
-    return _fit_db(observed, catalogue, ids, np.ones(observed.shape[0], dtype=bool))
+    return observed, catalogue, ids
 
 
 def _catalogue(
@@ -92,6 +152,15 @@ def _catalogue(
     return ids, catalogue
 
 
+def _score_window(
+    observed: NDArray[np.float64], reference: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], int, float]:
+    scores = np.sqrt(np.mean((reference - observed) ** 2, axis=1))
+    best = int(np.argmin(scores))
+    margin = np.partition(scores, 1)[1] - scores[best] if scores.size > 1 else np.inf
+    return scores, best, float(margin)
+
+
 def _fit_db(
     observed_db: NDArray[np.float64],
     reference_db: NDArray[np.float64],
@@ -104,11 +173,8 @@ def _fit_db(
     margin = np.full(window_count, np.nan)
     residual = np.full(observed_db.shape, np.nan)
     for row in np.flatnonzero(valid & np.isfinite(observed_db).all(axis=1)):
-        differences = reference_db - observed_db[row]
-        scores = np.sqrt(np.mean(differences**2, axis=1))
-        best = int(np.argmin(scores))
+        scores, best, margin[row] = _score_window(observed_db[row], reference_db)
         selected[row] = ids[best]
         rmse[row] = scores[best]
-        residual[row] = np.abs(differences[best])
-        margin[row] = np.partition(scores, 1)[1] - scores[best] if len(ids) > 1 else np.inf
+        residual[row] = np.abs(reference_db[best] - observed_db[row])
     return FitResult(tuple(selected), rmse, residual, margin)

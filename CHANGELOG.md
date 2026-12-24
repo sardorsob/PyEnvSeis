@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased changes after 0.1.0a5
+
+- Add `rmse_surface` for one window and `boundary_diagnostics` for fitted
+  windows on complete depth and flux grids.
+- Add `candidate_grid` to pair every supplied depth with every supplied flux
+  in order, including explicit zero-flux cases.
+- Match an `EseisSpectrogram` to a `ModelCatalogue` with `fit_eseis`.
+  The returned `EseisFitResult` keeps window labels, selected candidates and
+  diagnostics. The fitter checks frequency alignment and honors validity masks.
+
 ## 0.1.0a5 (unreleased)
 
 - Estimate velocity power density from resampled instrument output with
