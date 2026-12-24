@@ -10,7 +10,7 @@ and compare observations with candidate water depths and sediment fluxes.
 PyEnvSeis runs in Python with NumPy and SciPy. The package and import name
 are **`fluvialseis`**.
 
-[Install](#install) · [Quick start](#quick-start) · [User guide](GUIDE.md) · [Changes](CHANGELOG.md) · [Cite](#citation-and-license)
+[Install](#install) · [Quick start](#quick-start) · [Interactive examples](https://sardorsob.github.io/PyEnvSeis/) · [User guide](GUIDE.md) · [Changes](CHANGELOG.md) · [Cite](#citation-and-license)
 
 ## Install
 
@@ -57,9 +57,10 @@ with the same dominant frequency.
 | Model river noise and fit depth and flux | [Worked fluvial inversion](GUIDE.md#run-a-fluvial-inversion) |
 | Check competing solutions and grid limits | [RMSE surfaces and boundary flags](GUIDE.md#inspect-a-window-and-its-search-limits) |
 
-For a visual experiment, open [docs/index.html](docs/index.html) in a browser
-from your checkout. Change the synthetic river conditions and see when a wider
-grid improves the fit. [Reproduce the numbers in Python](docs/example.py).
+[Explore the inversion grid](https://sardorsob.github.io/PyEnvSeis/#inversion)
+to see when a wider grid improves the fit. For offline use, open
+`docs/index.html` from your checkout.
+[Reproduce the figures with the tested Python example](https://github.com/sardorsob/PyEnvSeis/blob/275343ca2dc98877d38cabb1eb82b1215ee0bd6a/docs/example.py).
 
 ## What matches R?
 

@@ -29,6 +29,9 @@ miniseed = ["obspy>=1.5.2"]
 test = ["pytest>=8.4", "ruff>=0.12", "mypy>=1.17"]
 
 [project.urls]
+Homepage = "https://sardorsob.github.io/PyEnvSeis/"
+Documentation = "https://github.com/sardorsob/PyEnvSeis/blob/main/GUIDE.md"
+Changelog = "https://github.com/sardorsob/PyEnvSeis/blob/main/CHANGELOG.md"
 Repository = "https://github.com/sardorsob/PyEnvSeis"
 Issues = "https://github.com/sardorsob/PyEnvSeis/issues"
 
